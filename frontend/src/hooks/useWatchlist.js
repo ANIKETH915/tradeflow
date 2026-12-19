@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { watchlistApi } from '../services/watchlistApi.js';
 
-export default function useWatchlist(token, stocks, onLogout) {
+export default function useWatchlist(token, stocks, onLogout, backendReady = true) {
     const [snapshot, setSnapshot] = useState(null);
     const [loading, setLoading] = useState(true);
     const [refreshing, setRefreshing] = useState(false);
@@ -20,6 +20,13 @@ export default function useWatchlist(token, stocks, onLogout) {
     }, [token]);
 
     useEffect(() => {
+        if (!backendReady) {
+            setRefreshing(false);
+            if (!hasSnapshot.current) {
+                setLoading(false);
+            }
+            return undefined;
+        }
         const version = ++sequence.current;
         const controller = new AbortController();
         const isInitial = !hasSnapshot.current;
@@ -59,9 +66,13 @@ export default function useWatchlist(token, stocks, onLogout) {
             });
 
         return () => controller.abort();
-    }, [token, stocks, revision, onLogout]);
+    }, [token, stocks, revision, onLogout, backendReady]);
 
-    const reload = useCallback(() => setRevision((value) => value + 1), []);
+    const reload = useCallback(() => {
+        if (backendReady) {
+            setRevision((value) => value + 1);
+        }
+    }, [backendReady]);
 
     return {
         snapshot,

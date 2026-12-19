@@ -19,6 +19,7 @@ import {
     FlaskConical,
 } from 'lucide-react';
 import Brand from '../components/Brand.jsx';
+import BackendConnection from '../components/BackendConnection.jsx';
 import PersonalOverview from '../components/PersonalOverview.jsx';
 import MarketWatch from '../components/MarketWatch.jsx';
 import PriceHistory from '../components/PriceHistory.jsx';
@@ -28,6 +29,7 @@ import PositionPanel from '../components/PositionPanel.jsx';
 import TradeHistory from '../components/TradeHistory.jsx';
 import { Empty, Loading, Notice, PanelBoundary } from '../components/Feedback.jsx';
 import { api } from '../services/api.js';
+import { useBackendReadiness } from '../context/BackendReadinessContext.jsx';
 import useNavigationDrawer from '../hooks/useNavigationDrawer.js';
 import useMarketOrder from '../hooks/useMarketOrder.js';
 import useMarketStream from '../hooks/useMarketStream.js';
@@ -49,6 +51,7 @@ const pages = [
     ['orders', 'Order history', ListOrdered],
 ];
 export default function Workspace({ session, onLogout, theme, toggleTheme }) {
+    const { ready: backendReady } = useBackendReadiness();
     const [page, setPage] = useState('overview');
     const [stocks, setStocks] = useState([]);
     const [portfolio, setPortfolio] = useState(null);
@@ -65,8 +68,11 @@ export default function Workspace({ session, onLogout, theme, toggleTheme }) {
     const fetchLock = useRef(false);
     const queuedRefresh = useRef(null);
     const historyPageRef = useRef(0);
+    const lastRefreshAtRef = useRef(0);
+    const wasReadyRef = useRef(false);
+    const hasPortfolioRef = useRef(false);
     const alive = useRef(true);
-    const watchlist = useWatchlist(token, stocks, onLogout);
+    const watchlist = useWatchlist(token, stocks, onLogout, backendReady);
     const unreadAlerts = unreadAlertCount(watchlist.snapshot?.alerts ?? []);
     useEffect(() => {
         alive.current = true;
@@ -77,7 +83,7 @@ export default function Workspace({ session, onLogout, theme, toggleTheme }) {
     }, []);
 
     const refresh = useCallback(async (historyPage = historyPageRef.current, automatic = false) => {
-        if (!alive.current) return false;
+        if (!alive.current || !backendReady) return false;
         if (fetchLock.current) {
             if (!automatic) {
                 queuedRefresh.current = { historyPage };
@@ -103,10 +109,13 @@ export default function Workspace({ session, onLogout, theme, toggleTheme }) {
                 resolvedOrders = await api.history(token, resolvedPage, controller.signal);
                 if (!alive.current) return false;
             }
+            hasPortfolioRef.current = true;
+            lastRefreshAtRef.current = Date.now();
             setStocks(quotes);
             setPortfolio(account);
             setHistory(resolvedOrders);
             setStale(false);
+            if (automatic) setError('');
             historyPageRef.current = resolvedPage;
             setSymbol(old => quotes.some(stock => stock.symbol === old)
                 ? old : (quotes[0]?.symbol ?? ''));
@@ -130,19 +139,34 @@ export default function Workspace({ session, onLogout, theme, toggleTheme }) {
                 }
             }
         }
-    }, [token, onLogout]);
+    }, [token, onLogout, backendReady]);
 
     useEffect(() => {
-        refresh();
-    }, [refresh]);
+        if (!backendReady) {
+            wasReadyRef.current = false;
+            queuedRefresh.current = null;
+            reads.current?.abort();
+            setLoading(false);
+            if (hasPortfolioRef.current) {
+                setStale(true);
+            }
+            return;
+        }
+        if (!wasReadyRef.current) {
+            wasReadyRef.current = true;
+            refresh(historyPageRef.current, hasPortfolioRef.current);
+        }
+    }, [backendReady, refresh]);
 
     const order = useMarketOrder({
-        session, refresh, readLock: fetchLock, stale, onLogout, setError, setMessage,
+        session, refresh, readLock: fetchLock, stale, backendReady, onLogout, setError, setMessage,
     });
     const { busy, pending, execute } = order;
     const streamStatus = useMarketStream(() => {
-        if (!busy) refresh(historyPageRef.current, true);
-    });
+        if (!busy && Date.now() - lastRefreshAtRef.current > 2000) {
+            refresh(historyPageRef.current, true);
+        }
+    }, { enabled: backendReady });
 
     function navigate(next) {
         setPage(next);
@@ -293,7 +317,7 @@ export default function Workspace({ session, onLogout, theme, toggleTheme }) {
                             className="outline-button refresh min-h-9 rounded-md border border-rule px-3
                                 py-2 text-xs font-medium hover:bg-raised disabled:opacity-50"
                             aria-label="Refresh account"
-                            disabled={loading || busy}
+                            disabled={loading || busy || !backendReady}
                             onClick={() => refresh()}
                         >
                             <RefreshCw size={16} className={loading ? 'spin' : ''} aria-hidden="true" />
@@ -335,11 +359,14 @@ export default function Workspace({ session, onLogout, theme, toggleTheme }) {
                             </div>
                         </div>
                     )}
+                    <BackendConnection hideWhenReady className="mb-3" />
                     <Notice error>{error}</Notice>
                     <Notice>{message}</Notice>
                     {stale && portfolio && (
                         <Notice error>
-                            Account data is stale. Trading is paused until Refresh succeeds.
+                            {backendReady
+                                ? 'Account data is stale. Trading is paused until Refresh succeeds.'
+                                : 'Showing last loaded data. Trading is paused until connection returns.'}
                         </Notice>
                     )}
                     {pending?.unavailable && (
@@ -359,7 +386,7 @@ export default function Workspace({ session, onLogout, theme, toggleTheme }) {
                                 type="button"
                                 className="outline-button min-h-9 rounded-md border border-rule px-3 py-2
                                     text-xs font-medium hover:bg-raised disabled:opacity-50"
-                                disabled={loading}
+                                disabled={loading || !backendReady}
                                 onClick={order.check}
                             >
                                 Check receipt
@@ -369,7 +396,7 @@ export default function Workspace({ session, onLogout, theme, toggleTheme }) {
                                     type="button"
                                     className="outline-button min-h-9 rounded-md border border-rule px-3
                                         py-2 text-xs font-medium hover:bg-raised disabled:opacity-50"
-                                    disabled={loading || stale}
+                                    disabled={loading || stale || !backendReady}
                                     onClick={order.retry}
                                 >
                                     Retry same order
@@ -393,12 +420,16 @@ export default function Workspace({ session, onLogout, theme, toggleTheme }) {
                         </div>
                     )}
                     {!portfolio ? (
-                        loading ? (
+                        loading && backendReady ? (
                             <Loading label="Connecting to your trading account…" />
                         ) : (
                             <Empty
                                 title="Account unavailable"
-                                description="Use Refresh to reconnect to the backend."
+                                description={
+                                    backendReady
+                                        ? 'Use Refresh to reconnect.'
+                                        : 'Waiting for connection to load your account.'
+                                }
                             />
                         )
                     ) : (
@@ -428,7 +459,7 @@ export default function Workspace({ session, onLogout, theme, toggleTheme }) {
                                     </div>
 
                                     <div className="min-w-0">
-                                        <PriceHistory stock={selected} />
+                                        <PriceHistory stock={selected} backendReady={backendReady} />
                                     </div>
 
                                     <div className="grid min-w-0 grid-cols-1 content-start gap-3
@@ -450,7 +481,7 @@ export default function Workspace({ session, onLogout, theme, toggleTheme }) {
                                                     stock={selected}
                                                     portfolio={portfolio}
                                                     busy={busy || loading}
-                                                    uncertain={stale || Boolean(pending)}
+                                                    uncertain={stale || !backendReady || Boolean(pending)}
                                                     onTrade={execute}
                                                 />
                                             ) : (
@@ -479,12 +510,13 @@ export default function Workspace({ session, onLogout, theme, toggleTheme }) {
                             {page === 'analytics' && (
                                 <Suspense fallback={<Loading label="Loading performance…" />}>
                                     <PortfolioAnalytics token={token} portfolio={portfolio}
-                                        onLogout={onLogout} />
+                                        backendReady={backendReady} onLogout={onLogout} />
                                 </Suspense>
                             )}
                             {page === 'research' && (
                                 <Suspense fallback={<Loading label="Loading strategy lab…" />}>
-                                    <ResearchLab token={token} stocks={stocks} onLogout={onLogout} />
+                                    <ResearchLab token={token} stocks={stocks}
+                                        backendReady={backendReady} onLogout={onLogout} />
                                 </Suspense>
                             )}
                             {page === 'watchlist' && (
@@ -492,6 +524,7 @@ export default function Workspace({ session, onLogout, theme, toggleTheme }) {
                                     token={token}
                                     stocks={stocks}
                                     state={watchlist}
+                                    backendReady={backendReady}
                                     onSelect={select}
                                     onLogout={onLogout}
                                 />
@@ -501,7 +534,8 @@ export default function Workspace({ session, onLogout, theme, toggleTheme }) {
                                 stocks={stocks}
                                 portfolio={portfolio}
                                 visible={page === 'conditional'}
-                                tradingPaused={busy || stale || Boolean(pending)}
+                                tradingPaused={busy || stale || !backendReady || Boolean(pending)}
+                                backendReady={backendReady}
                                 selectedSymbol={symbol}
                                 onRefresh={refresh}
                                 onLogout={onLogout}
@@ -510,7 +544,7 @@ export default function Workspace({ session, onLogout, theme, toggleTheme }) {
                                 <TradeHistory
                                     history={history}
                                     stocks={stocks}
-                                    busy={loading || busy}
+                                    busy={loading || busy || !backendReady}
                                     onPage={p => refresh(p)}
                                     onRefresh={() => refresh(history?.page ?? 0)}
                                 />

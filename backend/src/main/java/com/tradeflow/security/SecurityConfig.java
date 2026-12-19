@@ -85,8 +85,33 @@ public class SecurityConfig {
                         .requestMatchers(HttpMethod.POST, "/api/v1/conditional-orders",
                                 "/api/v1/conditional-orders/*/cancel").authenticated()
                         .anyRequest().denyAll())
-                .oauth2ResourceServer(oauth -> oauth.jwt(Customizer.withDefaults()))
+                .exceptionHandling(exceptions -> exceptions
+                        .authenticationEntryPoint(unauthorizedHandler())
+                        .accessDeniedHandler(accessDeniedHandler()))
+                .oauth2ResourceServer(oauth -> oauth
+                        .authenticationEntryPoint(unauthorizedHandler())
+                        .accessDeniedHandler(accessDeniedHandler())
+                        .jwt(Customizer.withDefaults()))
                 .build();
+    }
+
+    private static org.springframework.security.web.AuthenticationEntryPoint unauthorizedHandler() {
+        return (request, response, authException) -> {
+            response.setStatus(401);
+            response.setHeader("WWW-Authenticate", "Bearer");
+            response.setHeader("Cache-Control", "no-store");
+            response.setContentType("application/json");
+            response.getWriter().write("{\"message\":\"Authentication required\"}");
+        };
+    }
+
+    private static org.springframework.security.web.access.AccessDeniedHandler accessDeniedHandler() {
+        return (request, response, deniedException) -> {
+            response.setStatus(403);
+            response.setHeader("Cache-Control", "no-store");
+            response.setContentType("application/json");
+            response.getWriter().write("{\"message\":\"Access denied\"}");
+        };
     }
 
     @Bean

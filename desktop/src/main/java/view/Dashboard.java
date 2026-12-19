@@ -980,9 +980,15 @@ public class Dashboard extends JFrame {
                 "Confirm Hard Reset", JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE);
             if (confirm == JOptionPane.YES_OPTION) {
                 user.resetTradingAccount();
-                persistData();
+                boolean saved = persistData();
                 refreshAllViews();
-                JOptionPane.showMessageDialog(panel, "Local simulator data reset successfully.", "Reset Done", JOptionPane.INFORMATION_MESSAGE);
+                if (saved) {
+                    JOptionPane.showMessageDialog(panel, "Local simulator data reset successfully.", "Reset Done", JOptionPane.INFORMATION_MESSAGE);
+                } else {
+                    JOptionPane.showMessageDialog(panel,
+                            "Simulator account was reset for this session, but changes could not be saved.",
+                            "Save Warning", JOptionPane.WARNING_MESSAGE);
+                }
             }
         });
 
@@ -1030,13 +1036,20 @@ public class Dashboard extends JFrame {
         market.refreshPrices();
         lastRefreshTime = LocalTime.now().format(TIME_FMT);
         refreshAllViews();
-        persistData();
+        boolean saved = persistData();
         animateMarketRefresh();
 
-        JOptionPane.showMessageDialog(this,
-                "Updated stock prices with simulated volatility.",
-                "Prices Synced",
-                JOptionPane.INFORMATION_MESSAGE);
+        if (saved) {
+            JOptionPane.showMessageDialog(this,
+                    "Updated stock prices with simulated volatility.",
+                    "Prices Synced",
+                    JOptionPane.INFORMATION_MESSAGE);
+        } else {
+            JOptionPane.showMessageDialog(this,
+                    "Stock prices updated for this session, but changes could not be saved.",
+                    "Save Warning",
+                    JOptionPane.WARNING_MESSAGE);
+        }
     }
 
     private void animateMarketRefresh() {
@@ -1083,13 +1096,20 @@ public class Dashboard extends JFrame {
         }
 
         if (user.buyStock(stock, qty)) {
-            persistData();
+            boolean saved = persistData();
             refreshAllViews();
             quantityField.setText("");
-            JOptionPane.showMessageDialog(this,
-                    "Successfully filled buy order for " + qty + " shares of " + stock.getCompany() + ".",
-                    "Order Executed",
-                    JOptionPane.INFORMATION_MESSAGE);
+            if (saved) {
+                JOptionPane.showMessageDialog(this,
+                        "Successfully filled buy order for " + qty + " shares of " + stock.getCompany() + ".",
+                        "Order Executed",
+                        JOptionPane.INFORMATION_MESSAGE);
+            } else {
+                JOptionPane.showMessageDialog(this,
+                        "Buy order executed for this session, but changes could not be saved.",
+                        "Save Warning",
+                        JOptionPane.WARNING_MESSAGE);
+            }
         } else {
             showError("Unable to execute order. Please review your balance.");
         }
@@ -1132,13 +1152,20 @@ public class Dashboard extends JFrame {
         }
 
         if (user.sellStock(stock, qty)) {
-            persistData();
+            boolean saved = persistData();
             refreshAllViews();
             quantityField.setText("");
-            JOptionPane.showMessageDialog(this,
-                    "Successfully filled sell order for " + qty + " shares of " + stock.getCompany() + ".",
-                    "Order Executed",
-                    JOptionPane.INFORMATION_MESSAGE);
+            if (saved) {
+                JOptionPane.showMessageDialog(this,
+                        "Successfully filled sell order for " + qty + " shares of " + stock.getCompany() + ".",
+                        "Order Executed",
+                        JOptionPane.INFORMATION_MESSAGE);
+            } else {
+                JOptionPane.showMessageDialog(this,
+                        "Sell order executed for this session, but changes could not be saved.",
+                        "Save Warning",
+                        JOptionPane.WARNING_MESSAGE);
+            }
         } else {
             showError("Unable to execute order. Please review your holdings.");
         }
@@ -1480,14 +1507,16 @@ public class Dashboard extends JFrame {
         statusPortfolioValueLabel.setForeground(accentTeal);
     }
 
-    private void persistData() {
+    private boolean persistData() {
         try {
             fileManager.saveAll(market, user);
+            return true;
         } catch (IOException e) {
             JOptionPane.showMessageDialog(this,
-                    "Failed to save simulator data: " + e.getMessage(),
+                    "Unable to save your changes. Please try again.",
                     "Save Error",
                     JOptionPane.ERROR_MESSAGE);
+            return false;
         }
     }
 

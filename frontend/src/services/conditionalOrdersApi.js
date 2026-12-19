@@ -22,7 +22,7 @@ export function newOrderId() {
     return globalThis.crypto.randomUUID();
 }
 
-export { isUncertain } from './api.js';
+export { isConnectivityFailure, isUncertain } from './api.js';
 
 export const conditionalOrdersApi = {
     list: (token, signal) => request('/conditional-orders', { token, signal }),

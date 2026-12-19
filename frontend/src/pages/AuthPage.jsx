@@ -9,13 +9,16 @@ import {
     Sun,
 } from 'lucide-react';
 import Brand from '../components/Brand.jsx';
+import BackendConnection from '../components/BackendConnection.jsx';
 import AuthVisualPanel from '../components/AuthVisualPanel.jsx';
 import { Notice } from '../components/Feedback.jsx';
+import { useBackendReadiness } from '../context/BackendReadinessContext.jsx';
 import { api } from '../services/api.js';
 
 const encoder = new TextEncoder();
 
 export default function AuthPage({ mode, sessionNotice = '', onMode, onBack, onLogin, theme, toggleTheme }) {
+    const { ready: backendReady } = useBackendReadiness();
     const register = mode === 'register';
     const isLight = theme === 'light';
     const [name, setName] = useState('');
@@ -53,7 +56,7 @@ export default function AuthPage({ mode, sessionNotice = '', onMode, onBack, onL
 
     async function submit(event) {
         event.preventDefault();
-        if (busy) return;
+        if (busy || !backendReady) return;
         setError('');
         setMessage('');
 
@@ -203,6 +206,8 @@ export default function AuthPage({ mode, sessionNotice = '', onMode, onBack, onL
                                 : 'Welcome back. Enter your email and password to continue.'}
                         </p>
                     </header>
+
+                    <BackendConnection className="mb-5" />
 
                     {(sessionNotice || error || message) && (
                         <div className="mb-5">
@@ -387,7 +392,8 @@ export default function AuthPage({ mode, sessionNotice = '', onMode, onBack, onL
                         <button
                             type="submit"
                             className="mt-2 inline-flex min-h-11 w-full items-center justify-center gap-2 rounded-lg bg-action px-4 py-2.5 text-sm font-semibold text-action-ink shadow-xs transition-all hover:brightness-105 disabled:opacity-60"
-                            disabled={busy}
+                            disabled={busy || !backendReady}
+                            aria-disabled={busy || !backendReady}
                         >
                             {busy ? (
                                 <>

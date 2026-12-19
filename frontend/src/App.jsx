@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { BackendReadinessProvider } from './context/BackendReadinessContext.jsx';
 import Landing from './pages/Landing.jsx';
 import AuthPage from './pages/AuthPage.jsx';
 import Workspace from './pages/Workspace.jsx';
@@ -61,8 +62,9 @@ export default function App() {
 
     const toggleTheme = () => setTheme(t => (t === 'dark' ? 'light' : 'dark'));
 
+    let content;
     if (session) {
-        return (
+        content = (
             <Workspace
                 key={session.trader.id}
                 session={session}
@@ -71,10 +73,8 @@ export default function App() {
                 toggleTheme={toggleTheme}
             />
         );
-    }
-
-    if (screen === 'login' || screen === 'register') {
-        return (
+    } else if (screen === 'login' || screen === 'register') {
+        content = (
             <AuthPage
                 mode={screen}
                 theme={theme}
@@ -88,13 +88,15 @@ export default function App() {
                 onLogin={login}
             />
         );
+    } else {
+        content = (
+            <Landing
+                onAuth={openAuth}
+                theme={theme}
+                toggleTheme={toggleTheme}
+            />
+        );
     }
 
-    return (
-        <Landing
-            onAuth={openAuth}
-            theme={theme}
-            toggleTheme={toggleTheme}
-        />
-    );
+    return <BackendReadinessProvider>{content}</BackendReadinessProvider>;
 }

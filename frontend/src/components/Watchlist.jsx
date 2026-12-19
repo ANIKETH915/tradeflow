@@ -12,12 +12,12 @@ import {
 } from 'lucide-react';
 
 import ScrollableTable from './ScrollableTable.jsx';
-import { isUncertain } from '../services/api.js';
+import { isConnectivityFailure, isUncertain } from '../services/api.js';
 import { Loading, Notice } from './Feedback.jsx';
 import { normalizeAlertTarget, unreadAlertCount, watchlistApi } from '../services/watchlistApi.js';
 import { dateTime, inr, pct, tone } from '../utils/format.js';
 
-export default function Watchlist({ token, stocks, state, onSelect, onLogout }) {
+export default function Watchlist({ token, stocks, state, backendReady = true, onSelect, onLogout }) {
     const [itemSymbol, setItemSymbol] = useState('');
     const [alertSymbol, setAlertSymbol] = useState('');
     const [direction, setDirection] = useState('ABOVE');
@@ -43,10 +43,10 @@ export default function Watchlist({ token, stocks, state, onSelect, onLogout }) 
         ? alertSymbol
         : stocks[0]?.symbol ?? '';
     const selectedQuote = stocks.find((stock) => stock.symbol === chosenAlert);
-    const disabled = working || !state.snapshot;
+    const disabled = !backendReady || working || !state.snapshot;
 
     async function mutate(action, success, after) {
-        if (lock.current || disabled) {
+        if (!backendReady || lock.current || disabled) {
             return;
         }
         lock.current = true;
@@ -54,6 +54,7 @@ export default function Watchlist({ token, stocks, state, onSelect, onLogout }) 
         setMessage('');
         setFailure('');
         let loggedOut = false;
+        let hitConnectivity = false;
         try {
             await action();
             setMessage(success);
@@ -64,12 +65,13 @@ export default function Watchlist({ token, stocks, state, onSelect, onLogout }) 
                 onLogout('Your session expired. Please sign in again.');
                 return;
             }
+            hitConnectivity = isConnectivityFailure(error);
             setFailure(
                 error.message +
                     (isUncertain(error) ? ' Refresh to check whether the change was saved.' : '')
             );
         } finally {
-            if (!loggedOut) state.reload();
+            if (!loggedOut && !hitConnectivity) state.reload();
             lock.current = false;
             setWorking(false);
         }
@@ -150,8 +152,10 @@ export default function Watchlist({ token, stocks, state, onSelect, onLogout }) 
                 <button
                     type="button"
                     className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-rule bg-panel px-3 py-1.5 text-xs font-medium text-ink transition-colors hover:bg-raised disabled:opacity-50"
-                    disabled={working || state.loading || state.refreshing}
-                    onClick={state.reload}
+                    disabled={!backendReady || working || state.loading || state.refreshing}
+                    onClick={() => {
+                        if (backendReady) state.reload();
+                    }}
                 >
                     <RefreshCw
                         size={14}

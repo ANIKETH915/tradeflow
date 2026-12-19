@@ -178,7 +178,7 @@ function EquityChart({ equity }) {
     );
 }
 
-export default function ResearchLab({ token, stocks, onLogout }) {
+export default function ResearchLab({ token, stocks, backendReady = true, onLogout }) {
     const [range, setRange] = useState('7D');
     const [risk, setRisk] = useState(null);
     const [riskLoading, setRiskLoading] = useState(true);
@@ -197,6 +197,10 @@ export default function ResearchLab({ token, stocks, onLogout }) {
         : stocks[0]?.symbol ?? '';
 
     useEffect(() => {
+        if (!backendReady) {
+            setRiskLoading(false);
+            return undefined;
+        }
         const controller = new AbortController();
         let active = true;
         setRiskLoading(true);
@@ -220,7 +224,7 @@ export default function ResearchLab({ token, stocks, onLogout }) {
             active = false;
             controller.abort();
         };
-    }, [token, range, revision, onLogout]);
+    }, [token, range, revision, onLogout, backendReady]);
 
     useEffect(
         () => () => {
@@ -232,7 +236,7 @@ export default function ResearchLab({ token, stocks, onLogout }) {
 
     async function submit(event) {
         event.preventDefault();
-        if (pending.current || !selected || !validCapital(capital)) return;
+        if (!backendReady || pending.current || !selected || !validCapital(capital)) return;
         const controller = new AbortController();
         pending.current = controller;
         const options = { symbol: selected, range: rangeWindow, strategy, capital };
@@ -325,8 +329,10 @@ export default function ResearchLab({ token, stocks, onLogout }) {
                         <button
                             type="button"
                             className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-rule bg-panel px-3 py-1.5 text-xs font-medium text-ink transition-colors hover:bg-raised disabled:opacity-50"
-                            disabled={riskLoading}
-                            onClick={() => setRevision((value) => value + 1)}
+                            disabled={riskLoading || !backendReady}
+                            onClick={() => {
+                                if (backendReady) setRevision((value) => value + 1);
+                            }}
                         >
                             <RefreshCw
                                 size={14}
@@ -538,7 +544,7 @@ export default function ResearchLab({ token, stocks, onLogout }) {
 
                     <button
                         type="submit"
-                        disabled={busy || !selected || !validCapital(capital)}
+                        disabled={busy || !backendReady || !selected || !validCapital(capital)}
                         className="inline-flex min-h-10 items-center justify-center gap-2 rounded-lg bg-action px-4 py-2 text-sm font-semibold text-action-ink transition-opacity hover:opacity-90 disabled:opacity-50"
                     >
                         <Play size={14} aria-hidden="true" />
