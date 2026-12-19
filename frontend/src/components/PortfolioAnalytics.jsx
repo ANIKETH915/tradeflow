@@ -470,7 +470,7 @@ function TradePerformanceCard({ current }) {
     );
 }
 
-export default function PortfolioAnalytics({ token, portfolio, onLogout }) {
+export default function PortfolioAnalytics({ token, portfolio, backendReady = true, onLogout }) {
     const [range, setRange] = useState('7D');
     const [data, setData] = useState(null);
     const [error, setError] = useState('');
@@ -484,6 +484,10 @@ export default function PortfolioAnalytics({ token, portfolio, onLogout }) {
     }`;
 
     useEffect(() => {
+        if (!backendReady) {
+            setLoading(false);
+            return undefined;
+        }
         const controller = new AbortController();
         let active = true;
         setLoading(true);
@@ -507,10 +511,10 @@ export default function PortfolioAnalytics({ token, portfolio, onLogout }) {
             active = false;
             controller.abort();
         };
-    }, [token, range, accountKey, revision, onLogout]);
+    }, [token, range, accountKey, revision, onLogout, backendReady]);
 
     async function exportReport(report) {
-        if (exporting) return;
+        if (exporting || !backendReady) return;
         setExporting(true);
         setError('');
         setExportNotice('');
@@ -581,8 +585,10 @@ export default function PortfolioAnalytics({ token, portfolio, onLogout }) {
                     <button
                         type="button"
                         className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-rule bg-panel px-3 py-1.5 text-xs font-medium text-ink transition-colors hover:bg-raised disabled:opacity-50"
-                        disabled={loading}
-                        onClick={() => setRevision((value) => value + 1)}
+                        disabled={loading || !backendReady}
+                        onClick={() => {
+                            if (backendReady) setRevision((value) => value + 1);
+                        }}
                     >
                         <RefreshCw
                             size={14}
@@ -595,7 +601,7 @@ export default function PortfolioAnalytics({ token, portfolio, onLogout }) {
                     <button
                         type="button"
                         className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-rule bg-panel px-3 py-1.5 text-xs font-medium text-ink transition-colors hover:bg-raised disabled:opacity-50"
-                        disabled={exporting}
+                        disabled={exporting || !backendReady}
                         onClick={() => exportReport('portfolio')}
                     >
                         <Download size={14} aria-hidden="true" />
@@ -605,7 +611,7 @@ export default function PortfolioAnalytics({ token, portfolio, onLogout }) {
                     <button
                         type="button"
                         className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-rule bg-panel px-3 py-1.5 text-xs font-medium text-ink transition-colors hover:bg-raised disabled:opacity-50"
-                        disabled={exporting}
+                        disabled={exporting || !backendReady}
                         onClick={() => exportReport('trades')}
                         title="Latest 1,000 executed trades"
                     >

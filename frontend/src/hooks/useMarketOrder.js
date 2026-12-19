@@ -15,7 +15,7 @@ function loadIntent(storageKey) {
 }
 
 export default function useMarketOrder({
-    session, refresh, readLock, stale, onLogout, setError, setMessage,
+    session, refresh, readLock, stale, backendReady = true, onLogout, setError, setMessage,
 }) {
     // Persist only the intended order, never credentials or a bearer token.
     const storageKey = `tradeflow.pending.${session.trader.id}`;
@@ -45,7 +45,7 @@ export default function useMarketOrder({
     }
 
     async function resolve(intent, lookup) {
-        if (active.current || readLock.current || !validIntent(intent)) return;
+        if (!backendReady || active.current || readLock.current || !validIntent(intent)) return;
         const controller = new AbortController();
         active.current = controller;
         setBusy(true);
@@ -89,7 +89,7 @@ export default function useMarketOrder({
     }
 
     function execute(side, symbol, quantity) {
-        if (pending || active.current || stale) return false;
+        if (!backendReady || pending || active.current || stale) return false;
         if (readLock.current) {
             setError('Refreshing account quotes — please confirm your order again.');
             return false;
@@ -114,9 +114,12 @@ export default function useMarketOrder({
 
     return {
         pending, busy, execute, missing,
-        check: () => resolve(pending, true),
+        check: () => {
+            if (!backendReady) return;
+            return resolve(pending, true);
+        },
         retry: () => {
-            if (missing && !stale) return resolve(pending, false);
+            if (backendReady && missing && !stale) return resolve(pending, false);
         },
     };
 }

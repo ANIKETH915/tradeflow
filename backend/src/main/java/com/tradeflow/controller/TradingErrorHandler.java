@@ -4,16 +4,26 @@ import com.tradeflow.analytics.PortfolioAnalyticsController;
 import com.tradeflow.analytics.ResearchController;
 import com.tradeflow.orders.ConditionalOrderController;
 import com.tradeflow.watchlist.WatchlistController;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.dao.DataAccessResourceFailureException;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.dao.TransientDataAccessException;
 import org.springframework.http.CacheControl;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.HttpStatusCode;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
+import org.springframework.jdbc.CannotGetJdbcConnectionException;
+import org.springframework.web.HttpMediaTypeNotSupportedException;
+import org.springframework.web.HttpRequestMethodNotSupportedException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
+import org.springframework.web.bind.MissingServletRequestParameterException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 import org.springframework.web.server.ResponseStatusException;
+import org.springframework.web.servlet.resource.NoResourceFoundException;
 
 import java.util.Map;
 
@@ -24,9 +34,12 @@ import java.util.Map;
         ResearchController.class,
         WatchlistController.class,
         PriceHistoryController.class,
-        MarketController.class
+        MarketController.class,
+        StatusController.class
 })
 public class TradingErrorHandler {
+    private static final Logger LOG = LoggerFactory.getLogger(TradingErrorHandler.class);
+
     @ExceptionHandler(MethodArgumentNotValidException.class)
     public ResponseEntity<Map<String, String>> invalidInput() {
         return error(HttpStatus.BAD_REQUEST, "Invalid request fields");
@@ -37,14 +50,50 @@ public class TradingErrorHandler {
         return error(HttpStatus.BAD_REQUEST, "Invalid request payload");
     }
 
-    @ExceptionHandler(MethodArgumentTypeMismatchException.class)
+    @ExceptionHandler({MethodArgumentTypeMismatchException.class, MissingServletRequestParameterException.class})
     public ResponseEntity<Map<String, String>> badParameter() {
         return error(HttpStatus.BAD_REQUEST, "Invalid request parameter");
+    }
+
+    @ExceptionHandler(HttpRequestMethodNotSupportedException.class)
+    public ResponseEntity<Map<String, String>> methodNotAllowed() {
+        return error(HttpStatus.METHOD_NOT_ALLOWED, "Method not allowed");
+    }
+
+    @ExceptionHandler(HttpMediaTypeNotSupportedException.class)
+    public ResponseEntity<Map<String, String>> unsupportedMediaType() {
+        return error(HttpStatus.UNSUPPORTED_MEDIA_TYPE, "Unsupported content type");
+    }
+
+    @ExceptionHandler(NoResourceFoundException.class)
+    public ResponseEntity<Map<String, String>> notFound() {
+        return error(HttpStatus.NOT_FOUND, "Resource not found");
+    }
+
+    @ExceptionHandler(DataIntegrityViolationException.class)
+    public ResponseEntity<Map<String, String>> conflict() {
+        return error(HttpStatus.CONFLICT, "Request conflicts with existing data");
     }
 
     @ExceptionHandler(ResponseStatusException.class)
     public ResponseEntity<Map<String, String>> status(ResponseStatusException ex) {
         return error(ex.getStatusCode(), ex.getReason() == null ? "Request failed" : ex.getReason());
+    }
+
+    @ExceptionHandler({
+            CannotGetJdbcConnectionException.class,
+            DataAccessResourceFailureException.class,
+            TransientDataAccessException.class
+    })
+    public ResponseEntity<Map<String, String>> serviceUnavailable(RuntimeException ex) {
+        LOG.warn("API request hit temporary data access failure: {}", ex.getClass().getSimpleName());
+        return error(HttpStatus.SERVICE_UNAVAILABLE, "Service temporarily unavailable");
+    }
+
+    @ExceptionHandler(Exception.class)
+    public ResponseEntity<Map<String, String>> unexpected(Exception ex) {
+        LOG.error("Unhandled API error: {}", ex.getClass().getSimpleName());
+        return error(HttpStatus.INTERNAL_SERVER_ERROR, "Internal server error");
     }
 
     private ResponseEntity<Map<String, String>> error(HttpStatusCode status, String message) {

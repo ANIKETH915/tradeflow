@@ -19,6 +19,7 @@ import {
     X,
 } from 'lucide-react';
 import Brand from '../components/Brand.jsx';
+import BackendConnection from '../components/BackendConnection.jsx';
 import ProductTour from '../components/landing/ProductTour.jsx';
 import {
     AnalyticsArcMotif,
@@ -392,7 +393,11 @@ export default function Landing({ onAuth, theme, toggleTheme }) {
                                 </a>
                             </div>
 
-                            <div className="mt-7 flex flex-wrap items-center gap-x-6 gap-y-2 border-t border-rule pt-5 text-xs text-secondary">
+                            <div className="mt-4">
+                                <BackendConnection variant="inline" />
+                            </div>
+
+                            <div className="mt-5 flex flex-wrap items-center gap-x-6 gap-y-2 border-t border-rule pt-5 text-xs text-secondary">
                                 <span className="inline-flex items-center gap-1.5">
                                     <ShieldCheck size={15} className="text-action" aria-hidden="true" />
                                     Virtual INR funds only

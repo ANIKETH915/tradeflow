@@ -1,16 +1,137 @@
 import { matchesReceipt, validResponse } from './responses.js';
 
+export const SAFE_ERROR_MESSAGES = {
+    badRequest: 'Please check the information you entered.',
+    invalidCredentials: 'Invalid email or password.',
+    sessionExpired: 'Your session expired. Please sign in again.',
+    forbidden: "You don't have permission to perform this action.",
+    notFound: 'The requested information could not be found.',
+    methodNotAllowed: 'This action is not supported.',
+    conflict: 'This action conflicts with the current account state. Please refresh and try again.',
+    payloadTooLarge: 'The information submitted is too large.',
+    unsupportedMediaType: 'This request format is not supported.',
+    rateLimited: 'Too many requests. Please try again shortly.',
+    serverError: 'Something went wrong. Please try again.',
+    unavailable: 'The service is temporarily unavailable. Please try again.',
+    network: 'Unable to connect. Please check your internet connection.',
+    timeout: 'This is taking longer than expected.',
+    unexpectedResponse: 'Unable to complete your request. Please try again.',
+};
+
+// Explicit allowlist of safe business validation strings emitted by TradeFlow backend handlers.
+// Unknown server messages are never surfaced directly to users.
+const TRUSTED_BUSINESS_MESSAGES = new Map([
+    ['Invalid credentials', SAFE_ERROR_MESSAGES.invalidCredentials],
+    ['Password exceeds 72 UTF-8 bytes', 'Password must be at most 72 UTF-8 bytes.'],
+    [
+        'Account could not be created due to a data conflict',
+        'Unable to complete registration. Please check your details and try again.',
+    ],
+    ['Invalid trade request', 'Invalid trade request'],
+    ['Request ID already used for a different trade', 'Request ID already used for a different trade'],
+    ['Unknown stock symbol', 'Selected stock is not available.'],
+    ['Stock not found', 'Selected stock is not available.'],
+    ['Trade amount exceeds account limits', 'Trade amount exceeds account limits'],
+    ['Insufficient virtual cash', 'Insufficient virtual cash'],
+    ['Holding exceeds account limits', 'Holding exceeds account limits'],
+    ['Insufficient shares', 'Insufficient shares'],
+    ['Cash balance exceeds account limits', 'Cash balance exceeds account limits'],
+    ['Receipt not found', 'Trade receipt not found.'],
+    ['Invalid pagination', 'Invalid page requested.'],
+    ['Request ID already used for a different order', 'Request ID already used for a different order'],
+    ['Pending order limit reached (50)', 'Pending order limit reached (50)'],
+    ['Order not found', 'Order not found'],
+    ['Only pending orders can be cancelled', 'Only pending orders can be cancelled'],
+    ['Invalid order fields', 'Please check your order details.'],
+    ['Quantity must be a whole number', 'Quantity must be a whole number'],
+    ['Invalid quantity or target price', 'Invalid quantity or target price'],
+    ['Invalid conditional order type', 'Invalid conditional order type'],
+    ['Watchlist limit reached', 'Watchlist limit reached'],
+    ['Alert details are required', 'Alert details are required'],
+    ['Direction must be ABOVE or BELOW', 'Direction must be ABOVE or BELOW'],
+    ['Price alert limit reached', 'Price alert limit reached'],
+    ['Triggered alert not found', 'Triggered alert not found'],
+    ['Invalid stock symbol', 'Invalid stock symbol'],
+    [
+        'Target must be positive, with at most two decimal places',
+        'Target must be positive, with at most two decimal places',
+    ],
+    ['Invalid range', 'Selected timeframe is not valid.'],
+    ['Invalid interval', 'Selected candle interval is not valid.'],
+    ['Invalid report', 'Selected report type is not valid.'],
+    ['Invalid backtest range', 'Selected backtest timeframe is not valid.'],
+    ['Invalid strategy or capital', 'Please choose a valid strategy and capital amount.'],
+    ['Too many samples; choose 1D', 'Too much history selected. Choose the 1D range.'],
+    ['Too many requests. Try again in a minute.', SAFE_ERROR_MESSAGES.rateLimited],
+    ['JSON request too large', SAFE_ERROR_MESSAGES.payloadTooLarge],
+]);
+
 export class ApiError extends Error {
-    constructor(message, status = 0) {
+    constructor(message, status = 0, kind = 'error') {
         super(message);
         this.name = 'ApiError';
         this.status = status;
+        this.kind = kind;
     }
 }
 
 export function isUncertain(error) {
     return !error.status || error.status >= 500 || error.status === 408
         || (error.status >= 200 && error.status < 300);
+}
+
+export function isConnectivityFailure(error) {
+    if (!error || error.name === 'AbortError') return false;
+    return error.status === 0 || error.status === 408
+        || error.status === 502 || error.status === 503 || error.status === 504;
+}
+
+export function classifyHttpError(status, rawMessage, path = '') {
+    if (status === 401) {
+        return {
+            kind: 'auth',
+            message: path === '/auth/login'
+                ? SAFE_ERROR_MESSAGES.invalidCredentials
+                : SAFE_ERROR_MESSAGES.sessionExpired,
+        };
+    }
+    if (typeof rawMessage === 'string') {
+        const trusted = TRUSTED_BUSINESS_MESSAGES.get(rawMessage.trim());
+        if (trusted) {
+            const kind = status === 409 ? 'conflict'
+                : status === 404 ? 'not_found'
+                    : status === 413 ? 'payload_too_large'
+                        : status === 429 ? 'rate_limit'
+                            : 'validation';
+            return { kind, message: trusted };
+        }
+    }
+    if (status === 400) return { kind: 'validation', message: SAFE_ERROR_MESSAGES.badRequest };
+    if (status === 403) return { kind: 'forbidden', message: SAFE_ERROR_MESSAGES.forbidden };
+    if (status === 404) return { kind: 'not_found', message: SAFE_ERROR_MESSAGES.notFound };
+    if (status === 405) return { kind: 'validation', message: SAFE_ERROR_MESSAGES.methodNotAllowed };
+    if (status === 408) return { kind: 'timeout', message: SAFE_ERROR_MESSAGES.timeout };
+    if (status === 409) return { kind: 'conflict', message: SAFE_ERROR_MESSAGES.conflict };
+    if (status === 413) return { kind: 'payload_too_large', message: SAFE_ERROR_MESSAGES.payloadTooLarge };
+    if (status === 415) return { kind: 'validation', message: SAFE_ERROR_MESSAGES.unsupportedMediaType };
+    if (status === 429) return { kind: 'rate_limit', message: SAFE_ERROR_MESSAGES.rateLimited };
+    if (status === 502 || status === 503 || status === 504) {
+        return { kind: 'service_unavailable', message: SAFE_ERROR_MESSAGES.unavailable };
+    }
+    if (status >= 500) return { kind: 'server', message: SAFE_ERROR_MESSAGES.serverError };
+    return { kind: 'unexpected_response', message: SAFE_ERROR_MESSAGES.unexpectedResponse };
+}
+
+let connectivityFailureListener = null;
+
+export function setConnectivityFailureListener(listener) {
+    connectivityFailureListener = typeof listener === 'function' ? listener : null;
+}
+
+function notifyConnectivity(path, error) {
+    if (path !== '/status' && isConnectivityFailure(error)) {
+        connectivityFailureListener?.(error);
+    }
 }
 
 function deadline(setting, fallback) {
@@ -67,7 +188,11 @@ export async function request(path, {
         });
         if ((csv || csvMeta) && response.ok) {
             if (!response.headers.get('content-type')?.includes('text/csv')) {
-                throw new ApiError('Unexpected report format.', response.status);
+                throw new ApiError(
+                    SAFE_ERROR_MESSAGES.unexpectedResponse,
+                    response.status,
+                    'unexpected_response'
+                );
             }
             const blob = await response.blob();
             if (csvMeta) {
@@ -83,25 +208,30 @@ export async function request(path, {
         const data = await response.json().catch(() => null);
         controller.signal.throwIfAborted();
         if (!response.ok) {
-            const fallback = response.status === 401
-                ? 'Authentication required. Please sign in again.'
-                : `Request failed (${response.status}).`;
-            throw new ApiError(
-                typeof data?.message === 'string' ? data.message : fallback,
-                response.status
-            );
+            const classified = classifyHttpError(response.status, data?.message, path);
+            const apiError = new ApiError(classified.message, response.status, classified.kind);
+            notifyConnectivity(path, apiError);
+            throw apiError;
         }
         if (!validResponse(path, method, data, body) || (intent && !matchesReceipt(data, intent))) {
-            throw new ApiError('The server returned an unexpected response.', response.status);
+            throw new ApiError(
+                SAFE_ERROR_MESSAGES.unexpectedResponse,
+                response.status,
+                'unexpected_response'
+            );
         }
         return data;
     } catch (error) {
         if (controller.signal.reason?.name === 'TimeoutError') {
-            throw new ApiError('Request timed out. Check your connection.', 408);
+            const timeoutError = new ApiError(SAFE_ERROR_MESSAGES.timeout, 408, 'timeout');
+            notifyConnectivity(path, timeoutError);
+            throw timeoutError;
         }
         if (controller.signal.aborted) throw controller.signal.reason;
         if (error instanceof ApiError || error.name === 'AbortError') throw error;
-        throw new ApiError('Could not reach TradeFlow. Check the backend connection.');
+        const networkError = new ApiError(SAFE_ERROR_MESSAGES.network, 0, 'network');
+        notifyConnectivity(path, networkError);
+        throw networkError;
     } finally {
         clearTimeout(timer);
         signal?.removeEventListener('abort', cancel);

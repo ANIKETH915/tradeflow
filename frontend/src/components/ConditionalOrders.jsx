@@ -13,6 +13,7 @@ import { Loading, Notice } from './Feedback.jsx';
 import {
     buildOrder,
     conditionalOrdersApi,
+    isConnectivityFailure,
     isUncertain,
     newOrderId,
     orderTypes,
@@ -47,6 +48,7 @@ export default function ConditionalOrders({
     onLogout,
     selectedSymbol,
     tradingPaused,
+    backendReady = true,
 }) {
     const [symbol, setSymbol] = useState('');
     const [type, setType] = useState('LIMIT_BUY');
@@ -98,6 +100,9 @@ export default function ConditionalOrders({
 
     const reload = useCallback(
         async (manual = false, force = false) => {
+            if (!backendReady) {
+                return;
+            }
             const initial = ordersRef.current === null;
             if (!manual && !force && !initial && (inFlightRef.current || lock.current)) {
                 return;
@@ -151,19 +156,20 @@ export default function ConditionalOrders({
                 }
             }
         },
-        [token, onLogout]
+        [token, onLogout, backendReady]
     );
 
     useEffect(() => {
-        if (visible) reload(false);
-    }, [visible, stocks, reload]);
+        if (visible && backendReady) reload(false);
+    }, [visible, stocks, backendReady, reload]);
 
     async function mutate(action, draft = null) {
-        if (lock.current) return;
+        if (!backendReady || lock.current) return;
         lock.current = true;
         setWorking(true);
         setError('');
         setMessage('');
+        let hitConnectivity = false;
         try {
             const result = await action();
             if (!alive.current) return;
@@ -183,6 +189,7 @@ export default function ConditionalOrders({
                 onLogout('Session expired. Review conditional orders before submitting again.');
                 return;
             }
+            hitConnectivity = isConnectivityFailure(failure);
             if (draft && isUncertain(failure)) {
                 updateRetry(draft);
                 setError(
@@ -198,8 +205,10 @@ export default function ConditionalOrders({
         } finally {
             lock.current = false;
             if (alive.current) {
-                await reload(false, true);
-                await onRefresh();
+                if (!hitConnectivity) {
+                    await reload(false, true);
+                    await onRefresh();
+                }
                 if (alive.current) setWorking(false);
             }
         }
@@ -207,7 +216,7 @@ export default function ConditionalOrders({
 
     function submit(event) {
         event.preventDefault();
-        if (tradingPaused || lock.current || retry || loading || !orders || loadError) return;
+        if (!backendReady || tradingPaused || lock.current || retry || loading || !orders || loadError) return;
         let draft;
         try {
             draft = buildOrder(newOrderId(), activeSymbol, type, quantity, target);
@@ -222,8 +231,8 @@ export default function ConditionalOrders({
         mutate(() => conditionalOrdersApi.create(token, draft), draft);
     }
 
-    const disabled = tradingPaused || working || orders === null || !!loadError || !!retry;
-    const cancelDisabled = working || orders === null || !!loadError;
+    const disabled = !backendReady || tradingPaused || working || orders === null || !!loadError || !!retry;
+    const cancelDisabled = !backendReady || working || orders === null || !!loadError;
 
     return (
         <div hidden={!visible}>
@@ -257,7 +266,7 @@ export default function ConditionalOrders({
                         <button
                             type="button"
                             className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-rule bg-panel px-3 py-1.5 text-xs font-medium text-ink transition-colors hover:bg-raised disabled:opacity-50"
-                            disabled={working || loading || refreshing}
+                            disabled={!backendReady || working || loading || refreshing}
                             onClick={() => reload(true)}
                         >
                             <RefreshCw
@@ -286,7 +295,7 @@ export default function ConditionalOrders({
                             <button
                                 type="button"
                                 className="inline-flex min-h-9 items-center rounded-lg border border-rule bg-panel px-3 py-1.5 text-xs font-semibold text-ink hover:bg-raised disabled:opacity-50"
-                                disabled={working || refreshing}
+                                disabled={!backendReady || working || refreshing}
                                 onClick={() => reload(true)}
                             >
                                 Check status
@@ -294,7 +303,7 @@ export default function ConditionalOrders({
                             <button
                                 type="button"
                                 className="inline-flex min-h-9 items-center rounded-lg border border-rule bg-panel px-3 py-1.5 text-xs font-semibold text-ink hover:bg-raised disabled:opacity-50"
-                                disabled={working || tradingPaused}
+                                disabled={!backendReady || working || tradingPaused}
                                 onClick={() =>
                                     mutate(() => conditionalOrdersApi.create(token, retry), retry)
                                 }

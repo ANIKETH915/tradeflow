@@ -49,10 +49,8 @@ public class Main {
         } catch (IOException e) {
             JOptionPane.showMessageDialog(
                     null,
-                    "Failed to load trading data from:\n"
-                            + fileManager.getDataDirectory()
-                            + "\n\nDetails: " + e.getMessage()
-                            + "\n\nExisting data files were preserved. Please inspect or repair the files before restarting.",
+                    "Unable to load your saved trading data. Your existing data has been preserved.\n\n"
+                            + "Please inspect or repair the saved data files before restarting.",
                     "TradeFlow Startup Error",
                     JOptionPane.ERROR_MESSAGE
             );

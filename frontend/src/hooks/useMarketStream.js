@@ -2,15 +2,20 @@ import { useEffect, useRef, useState } from 'react';
 
 import { createMarketConnection, marketSocketUrl } from '../services/marketConnection.js';
 
-export default function useMarketStream(onUpdate) {
+export default function useMarketStream(onUpdate, { enabled = true } = {}) {
     const callback = useRef(onUpdate);
-    const [status, setStatus] = useState('connecting');
+    const [status, setStatus] = useState(enabled ? 'connecting' : 'polling');
 
     useEffect(() => {
         callback.current = onUpdate;
     }, [onUpdate]);
 
     useEffect(() => {
+        if (!enabled) {
+            setStatus('polling');
+            return undefined;
+        }
+
         const refresh = () => {
             if (!document.hidden) {
                 callback.current();
@@ -47,7 +52,7 @@ export default function useMarketStream(onUpdate) {
             window.clearInterval(poll);
             document.removeEventListener('visibilitychange', onVisible);
         };
-    }, []);
+    }, [enabled]);
 
     return status;
 }

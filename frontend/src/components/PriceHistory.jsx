@@ -18,7 +18,7 @@ const INDICATORS = [
     ['ema20', 'EMA 20', 'Exponential Moving Average (20 candles) — reacts faster to recent price changes.'],
 ];
 
-export default function PriceHistory({ stock }) {
+export default function PriceHistory({ stock, backendReady = true }) {
     const [range, setRange] = useState('1D');
     const [interval, setIntervalValue] = useState('15M');
     const [mode, setMode] = useState('candles');
@@ -34,7 +34,8 @@ export default function PriceHistory({ stock }) {
     const key = `${symbol}:${range}:${interval}`;
 
     useEffect(() => {
-        if (!symbol) {
+        if (!symbol || !backendReady) {
+            setRefreshing(false);
             return undefined;
         }
         const controller = new AbortController();
@@ -81,7 +82,7 @@ export default function PriceHistory({ stock }) {
             controller.abort();
             window.clearInterval(timer);
         };
-    }, [symbol, range, interval, key, revision, quoteUpdatedAt]);
+    }, [symbol, range, interval, key, revision, quoteUpdatedAt, backendReady]);
 
     function toggleIndicator(indicatorKey) {
         setEnabled((current) =>
@@ -151,8 +152,11 @@ export default function PriceHistory({ stock }) {
 
                     <button
                         type="button"
-                        className="terminal-refresh inline-flex min-h-8 items-center gap-1.5 rounded-md border border-rule bg-canvas px-2.5 py-1.5 text-xs font-medium text-ink transition-colors hover:bg-raised"
-                        onClick={() => setRevision((value) => value + 1)}
+                        className="terminal-refresh inline-flex min-h-8 items-center gap-1.5 rounded-md border border-rule bg-canvas px-2.5 py-1.5 text-xs font-medium text-ink transition-colors hover:bg-raised disabled:opacity-50"
+                        disabled={!backendReady || refreshing}
+                        onClick={() => {
+                            if (backendReady) setRevision((value) => value + 1);
+                        }}
                         aria-label="Refresh chart"
                     >
                         <RefreshCw
