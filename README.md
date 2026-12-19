@@ -1,6 +1,10 @@
 # TradeFlow — Market Lab
 
-TradeFlow is an educational stock trading simulation and portfolio management platform delivered as a full-stack web workspace (Spring Boot, PostgreSQL, React, Tailwind CSS v4) alongside a standalone Java Swing desktop simulator.
+TradeFlow is an educational stock trading simulation and paper-trading portfolio management platform delivered as a full-stack web workspace (Spring Boot, PostgreSQL, React, Tailwind CSS v4) alongside a standalone offline Java Swing desktop simulator.
+
+- **Live Web App:** https://tradeflow-hazel-seven.vercel.app
+- **Production API:** https://tradeflow-backend-ls06.onrender.com
+- **Repository:** https://github.com/ANIKETH915/tradeflow
 
 ---
 
@@ -14,7 +18,8 @@ TradeFlow helps learners practice order execution, portfolio valuation, technica
 
 - **Server-authoritative accounting:** Cash balances, weighted average cost basis, realized P&L, unrealized P&L, and holdings are computed and locked transactionally on the server using `BigDecimal` and PostgreSQL `NUMERIC(19, 2)` columns.
 - **Simulated market feed with history:** Seeds five equities (`AAPL`, `AMZN`, `GOOGL`, `MSFT`, `TSLA`) in virtual INR (`₹`), records time-series price observations, and broadcasts real-time `MARKET_UPDATED` invalidations over WebSocket with automatic REST recovery.
-- **Dual client experience:** Full-stack React web application backed by Spring Boot and PostgreSQL, plus the original Java 17 Swing desktop simulator with atomic local file persistence.
+- **Smart backend wake-up & connection recovery:** Coordinates startup readiness checks against database-backed `GET /api/v1/status` (`5s` retry, `12s` per-attempt timeout, `180s` bounded deadline), stops checking once ready, pauses WebSocket/mutations during outages, and recovers automatically when service returns.
+- **Dual client experience:** Full-stack React web application backed by Spring Boot and PostgreSQL, plus the original standalone offline Java 17 Swing desktop simulator with atomic local file persistence.
 - **Educational analytics & strategy lab:** Portfolio history charts, asset allocation breakdowns, trade win-rate CSV exports, observed risk scoring, and rule-based strategy backtesting isolated from paper balances.
 
 ---
@@ -34,11 +39,11 @@ TradeFlow helps learners practice order execution, portfolio valuation, technica
 
 ## 4. Java Swing Desktop Application
 
-The `desktop/` module preserves the standalone Java 17 Swing trading simulator (`Dashboard` and `SplashScreen`):
+The `desktop/` module preserves the standalone **offline** Java 17 Swing trading simulator (`Dashboard` and `SplashScreen`). It makes no network calls and requires neither the Spring Boot backend nor PostgreSQL:
 
 - **Independent local storage:** Uses atomic temporary-file staging and target replacement with rollback (`FileManager`) against text files inside a local `data/` directory (`stocks.txt`, `portfolio.txt`, `transactions.txt`) rather than PostgreSQL.
 - **Self-initializing dataset:** On first launch without existing `data/` files beside the JAR (or working directory), the simulator automatically creates `data/`, initializes a `₹1,00,000.00` virtual account, and seeds default quotes.
-- **Built-in trading & theme UI:** Interactive market table, `BigDecimal` weighted-average cost accounting, quick-quantity order pad, portfolio P&L summary, transaction log, dark/light themes, and manual reset option.
+- **Built-in trading & theme UI:** Interactive market table, `BigDecimal` weighted-average cost accounting, quick-quantity order pad, portfolio P&L summary, transaction log, dark/light themes, manual reset option, and explicit save-error/save-warning dialogs (never misleading success dialogs) when local persistence fails.
 
 ---
 
@@ -54,23 +59,23 @@ The `desktop/` module preserves the standalone Java 17 Swing trading simulator (
 
 ## 6. System Architecture
 
-1. **Client Layer (`frontend/`):** React SPA communicating over stateless HTTPS/REST (`/api/v1/**`) with `Authorization: Bearer <token>` and `credentials: 'omit'`. Receives lightweight notifications (`READY` / `MARKET_UPDATED`) from `/api/v1/market/stream` to refresh account/market REST endpoints; periodic polling covers missed socket events.
-2. **Application Layer (`backend/`):** Enforces body limits, per-peer/per-account sliding-window rate limits, JWT claim validation, and CORS/WebSocket origin rules before delegating to transactional services that serialize account mutations with `PESSIMISTIC_WRITE` row locks (`paper_accounts` locked before `stock_quotes`).
+1. **Client Layer (`frontend/`):** React SPA communicating over stateless HTTPS/REST (`/api/v1/**`) with `Authorization: Bearer <token>` and `credentials: 'omit'`. Shares a single-flight `BackendReadinessContext` across pages to handle cold starts and transient outages without continuous polling, pausing WebSocket and account mutations until readiness returns. Receives lightweight notifications (`READY` / `MARKET_UPDATED`) from `/api/v1/market/stream` to refresh account/market REST endpoints; periodic polling covers missed socket events.
+2. **Application Layer (`backend/`):** Enforces body limits, per-peer/per-account sliding-window rate limits, JWT claim validation, fail-closed routing (`.anyRequest().denyAll()`), sanitized error advice (`AuthErrorHandler`, `TradingErrorHandler`), and CORS/WebSocket origin rules before delegating to transactional services that serialize account mutations with `PESSIMISTIC_WRITE` row locks (`paper_accounts` locked before `stock_quotes`).
 3. **Simulation & Analytics Schedulers (`backend/`):** Opt-in via `TRADEFLOW_SIMULATION_ENABLED=true`. Steps quotes at most once per `5` minutes within `±0.5%`, records `market_price_history` (retaining `7` days), evaluates `price_alerts` and up to `100` eligible conditional orders per cycle, and captures `5`-minute `portfolio_snapshots` buckets (retaining `30` days).
 4. **Database Layer (PostgreSQL):** Stores normalized schema tables managed exclusively via Flyway migrations (`V1`–`V9`) and validated at startup by Hibernate (`ddl-auto=validate`).
-5. **Desktop Runtime (`desktop/`):** Standalone desktop JVM process storing user state separately in local `.txt` files.
+5. **Desktop Runtime (`desktop/`):** Standalone offline desktop JVM process storing user state separately in local `.txt` files.
 
 ---
 
 ## 7. Project Folder Structure
 
 ```text
-stock_rading_platform/
+tradeflow/
 ├── backend/
 │   ├── src/main/java/com/tradeflow/
 │   │   ├── analytics/        # Analytics, CSV export, snapshots, RiskMetrics, BacktestEngine, indicators
 │   │   ├── config/           # WebSocket & market simulation schedulers
-│   │   ├── controller/       # Auth, market, price history, trading & error advice controllers
+│   │   ├── controller/       # Auth, market, price history, DB readiness (StatusController), trading & error handlers
 │   │   ├── dto/              # Request & redacted response records
 │   │   ├── entity/           # JPA entities matching Flyway V1–V9
 │   │   ├── market/           # Per-IP bounded WebSocket broadcast handler
@@ -96,10 +101,11 @@ stock_rading_platform/
 ├── frontend/
 │   ├── public/media/         # Auth artwork, backdrop photo, favicon, STUDIO-MEDIA-LICENSE.txt
 │   ├── src/
-│   │   ├── components/       # Workspace views, charts, landing tour, OrderTicket, Watchlist, etc.
+│   │   ├── components/       # Workspace views, charts, BackendConnection, landing tour, OrderTicket, Watchlist, etc.
+│   │   ├── context/          # BackendReadinessContext (single-flight wake-up & recovery state)
 │   │   ├── hooks/            # Auth, market order idempotency, WebSocket stream, drawer, watchlist
 │   │   ├── pages/            # Landing, AuthPage, Workspace
-│   │   ├── services/         # REST client, response validators, WS reconnect manager
+│   │   ├── services/         # REST client & safe error mapping (api.js), backendHealth.js, validators, WS manager
 │   │   ├── styles/           # Tailwind CSS v4 entry & theme tokens
 │   │   └── utils/            # BigInt paise formatters, chart adapters, research helpers
 │   ├── .env.example
@@ -134,8 +140,8 @@ stock_rading_platform/
 1. Clone the repository and enter the project root:
 
    ```powershell
-   git clone https://github.com/ANIKETH915/CodeAlpha_stock_trading_platform.git
-   cd CodeAlpha_stock_trading_platform
+   git clone https://github.com/ANIKETH915/tradeflow.git
+   cd tradeflow
    ```
 
 2. Install frontend dependencies:
@@ -226,7 +232,7 @@ java -jar backend/target/tradeflow-backend.jar
 Verify readiness once Flyway completes:
 
 - `GET http://localhost:8080/actuator/health` -> `{"status":"UP"}`
-- `GET http://localhost:8080/api/v1/status`
+- `GET http://localhost:8080/api/v1/status` -> `200 UP` or `503 DOWN` (`Cache-Control: no-store`, coalesced database validation with `3s` wait/fast-fail and `2s` result cache)
 - `GET http://localhost:8080/api/v1/market/stocks`
 
 ---
@@ -260,7 +266,7 @@ npm run desktop
 - **Password & Identity Protection:** Passwords require `12`–`72` characters (max `72` UTF-8 bytes) and are hashed with `BCryptPasswordEncoder(12)`. Unknown logins trigger a dummy BCrypt check; valid registrations return uniform `HTTP 202` responses without exposing email existence.
 - **JWT Session Model:** Tokens use HS256 with `iss="tradeflow"`, `aud="tradeflow-api"`, UUID `sub` + `jti`, and a `900`-second lifetime. The React client retains JWTs in memory only (`credentials: 'omit'`, never stored in browser storage); `401` responses trigger automatic session sign-out.
 - **API & Rate-Limit Controls:** Fixed `60`-second process-local limits cap peers at `300` API requests, `30` logins, and `30` registrations, and cap authenticated accounts at `60` trade/conditional-order mutations and `12` backtests (`20,000`-key cap, `HTTP 429` + `Retry-After: 60`). JSON command payloads fail at `16,384` bytes (`HTTP 413`).
-- **Headers, CORS & Error Hygiene:** API responses enforce `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'; base-uri 'none'`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-store` on authenticated/error payloads. Stack traces and internal error details are suppressed (`server.error.include-*=never`).
+- **Headers, CORS & Error Hygiene:** API responses enforce `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'; base-uri 'none'`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-store` on authenticated/error payloads. Routing fails closed (`.anyRequest().denyAll()`), stack traces and internal error details are suppressed (`server.error.include-*=never`), backend error advice returns sanitized JSON (`AuthErrorHandler`, `TradingErrorHandler`), and the frontend maps responses through an explicit safe-message allowlist (`api.js`).
 - **WebSocket & CSV Safeguards:** Market WebSockets accept read-only traffic only (`8` max connections per IP, `64` global max, `256`-byte frame limit, `45`-second heartbeat ping). CSV exports neutralize spreadsheet formula prefixes (`=`, `+`, `-`, `@`).
 - **Trading & Idempotency Safety:** Market buys/sells require `Idempotency-Key` (`UUID`) stored in PostgreSQL under the account lock, matching `(symbol, side, quantity)` on replay and exposing `GET /api/v1/trades/receipts/{key}` for uncertain outcome recovery. Conditional orders use matching client UUID deduplication.
 
@@ -268,12 +274,15 @@ npm run desktop
 
 ## 16. Deployment Overview
 
-TradeFlow is structured for a split cloud deployment using **Vercel** (frontend), **Render** (backend), and **Neon** (PostgreSQL):
+TradeFlow is deployed in a split cloud architecture using **Vercel** (frontend), **Render** (backend), and **Neon** (PostgreSQL):
+
+- **Frontend:** https://tradeflow-hazel-seven.vercel.app
+- **Backend:** https://tradeflow-backend-ls06.onrender.com
 
 1. **Neon PostgreSQL:** Provision a dedicated database and configure its direct TLS JDBC string using placeholder credentials/hostnames replaced at runtime: `jdbc:postgresql://<neon-host>/<database>?sslmode=verify-full&channelBinding=require&sslfactory=org.postgresql.ssl.DefaultJavaSSLFactory`.
-2. **Render Web Service (`backend/`):** Set Render Root Directory to `backend/` (uses [backend/Dockerfile](backend/Dockerfile) with Eclipse Temurin Java 17 Alpine and health check `/actuator/health`). Configure `TRADEFLOW_DB_URL` with the verified `?sslmode=verify-full&channelBinding=require&sslfactory=org.postgresql.ssl.DefaultJavaSSLFactory` JDBC URL, `TRADEFLOW_DB_USER`, `TRADEFLOW_DB_PASSWORD`, a stable `TRADEFLOW_JWT_SECRET`, `TRADEFLOW_SIMULATION_ENABLED=true` (single instance), `TRADEFLOW_FORWARD_HEADERS_STRATEGY=native` (only behind Render's proxy so rate limits stay per client), and `TRADEFLOW_API_ALLOWED_ORIGINS` / `TRADEFLOW_MARKET_ALLOWED_ORIGINS` set to your exact HTTPS Vercel origin without trailing slashes.
-3. **Vercel Frontend (`frontend/`):** Set Vercel Root Directory to `frontend/`. [frontend/vercel.json](frontend/vercel.json) provides SPA fallback rewrites and security headers. Set `VITE_API_BASE_URL` to your HTTPS Render backend origin and `VITE_MARKET_SOCKET_URL` to `wss://<render-host>/api/v1/market/stream`.
-4. Ensure both Render and Vercel enforce HTTPS/WSS. Note that free/sleeping hosting tiers pause the backend scheduler when idle.
+2. **Render Web Service (`backend/`):** Set Render Root Directory to `backend/` (uses [backend/Dockerfile](backend/Dockerfile) with Eclipse Temurin Java 17 Alpine and health check `/actuator/health`). Configure `TRADEFLOW_DB_URL` with the verified `?sslmode=verify-full&channelBinding=require&sslfactory=org.postgresql.ssl.DefaultJavaSSLFactory` JDBC URL, `TRADEFLOW_DB_USER`, `TRADEFLOW_DB_PASSWORD`, a stable `TRADEFLOW_JWT_SECRET`, `TRADEFLOW_SIMULATION_ENABLED=true` (single instance), `TRADEFLOW_FORWARD_HEADERS_STRATEGY=native` (only behind Render's proxy so rate limits stay per client), and `TRADEFLOW_API_ALLOWED_ORIGINS` / `TRADEFLOW_MARKET_ALLOWED_ORIGINS` set to `https://tradeflow-hazel-seven.vercel.app` (exact HTTPS origin, no trailing slash).
+3. **Vercel Frontend (`frontend/`):** Set Vercel Root Directory to `frontend/`. [frontend/vercel.json](frontend/vercel.json) provides SPA fallback rewrites and security headers. Set `VITE_API_BASE_URL` to `https://tradeflow-backend-ls06.onrender.com` and `VITE_MARKET_SOCKET_URL` to `wss://tradeflow-backend-ls06.onrender.com/api/v1/market/stream`.
+4. Ensure both Render and Vercel enforce HTTPS/WSS. Note that free/sleeping hosting tiers pause the backend scheduler when idle; the web client's readiness flow (`BackendReadinessContext`) handles cold-start wake-up automatically.
 
 ---
 
@@ -288,7 +297,7 @@ TradeFlow is structured for a split cloud deployment using **Vercel** (frontend)
 ## 18. Author Information
 
 - **Author:** Aniketh Bhat ([ANIKETH915](https://github.com/ANIKETH915))
-- **Repository:** `ANIKETH915/CodeAlpha_stock_trading_platform`
+- **Repository:** [ANIKETH915/tradeflow](https://github.com/ANIKETH915/tradeflow)
 
 ---
 
