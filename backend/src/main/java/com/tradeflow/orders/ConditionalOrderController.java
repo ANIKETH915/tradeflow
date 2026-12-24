@@ -14,6 +14,7 @@ import org.springframework.web.bind.annotation.RestController;
 import java.util.List;
 import java.util.UUID;
 
+/** The original order API, kept unchanged for existing clients. New features live in OrderController. */
 @RestController
 @RequestMapping("/api/v1/conditional-orders")
 public class ConditionalOrderController {
@@ -25,19 +26,19 @@ public class ConditionalOrderController {
     }
 
     @GetMapping
-    public ResponseEntity<List<ConditionalOrderService.Order>> list(@AuthenticationPrincipal Jwt jwt) {
+    public ResponseEntity<List<Order>> list(@AuthenticationPrincipal Jwt jwt) {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(orders.list(owner(jwt)));
     }
 
     @PostMapping
-    public ResponseEntity<ConditionalOrderService.Order> create(@AuthenticationPrincipal Jwt jwt,
+    public ResponseEntity<Order> create(@AuthenticationPrincipal Jwt jwt,
             @RequestBody ConditionalOrderService.Request request) {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore())
                 .body(orders.create(owner(jwt), request));
     }
 
     @PostMapping("/{id}/cancel")
-    public ResponseEntity<ConditionalOrderService.Order> cancel(@AuthenticationPrincipal Jwt jwt,
+    public ResponseEntity<Order> cancel(@AuthenticationPrincipal Jwt jwt,
             @PathVariable UUID id) {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(orders.cancel(owner(jwt), id));
     }

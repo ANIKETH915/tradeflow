@@ -2,6 +2,7 @@ package com.tradeflow.security;
 
 import com.nimbusds.jose.jwk.source.ImmutableSecret;
 import jakarta.servlet.DispatcherType;
+import com.zaxxer.hikari.HikariDataSource;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -35,6 +36,7 @@ import java.util.List;
 
 import javax.crypto.SecretKey;
 import javax.crypto.spec.SecretKeySpec;
+import javax.sql.DataSource;
 import java.util.Base64;
 import java.util.UUID;
 
@@ -45,7 +47,8 @@ public class SecurityConfig {
 
     @Bean
     SecurityFilterChain securityFilterChain(HttpSecurity http,
-            @Value("${tradeflow.api.max-json-bytes:16384}") int maxJsonBytes) throws Exception {
+            @Value("${tradeflow.api.max-json-bytes:16384}") int maxJsonBytes,
+            DataSource dataSource) throws Exception {
         return http
                 // Only Authorization-header bearer tokens; no cookie-based authentication.
                 .csrf(AbstractHttpConfigurer::disable)
@@ -55,7 +58,8 @@ public class SecurityConfig {
                         .addHeaderWriter(new StaticHeadersWriter("Content-Security-Policy",
                                 "default-src 'none'; frame-ancestors 'none'; base-uri 'none'")))
                 .addFilterAfter(new ApiBudgetFilter(), BearerTokenAuthenticationFilter.class)
-                .addFilterAfter(new JsonBodyLimitFilter(maxJsonBytes), ApiBudgetFilter.class)
+                .addFilterAfter(new DatabaseQueueFilter(() -> waitingForConnection(dataSource)), ApiBudgetFilter.class)
+                .addFilterAfter(new JsonBodyLimitFilter(maxJsonBytes), DatabaseQueueFilter.class)
                 .sessionManagement(s -> s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .requestCache(AbstractHttpConfigurer::disable)
                 .httpBasic(AbstractHttpConfigurer::disable)
@@ -64,6 +68,7 @@ public class SecurityConfig {
                 .authorizeHttpRequests(auth -> auth
                         .dispatcherTypeMatchers(DispatcherType.ERROR).permitAll()
                         .requestMatchers(HttpMethod.GET, "/api/v1/status", "/actuator/health",
+                                "/actuator/health/liveness", "/actuator/health/readiness",
                                 "/api/v1/market/stocks", "/api/v1/market/stocks/*",
                                 "/api/v1/market/stocks/*/history").permitAll()
                         .requestMatchers(HttpMethod.POST, "/api/v1/auth/register", "/api/v1/auth/login").permitAll()
@@ -84,6 +89,11 @@ public class SecurityConfig {
                                 "/api/v1/portfolio/analytics/export").authenticated()
                         .requestMatchers(HttpMethod.POST, "/api/v1/conditional-orders",
                                 "/api/v1/conditional-orders/*/cancel").authenticated()
+                        .requestMatchers(HttpMethod.GET, "/api/v1/orders", "/api/v1/orders/*",
+                                "/api/v1/portfolio/performance").authenticated()
+                        .requestMatchers(HttpMethod.POST, "/api/v1/orders", "/api/v1/orders/exit-plans",
+                                "/api/v1/orders/estimate/preview", "/api/v1/orders/estimate/risk-reward",
+                                "/api/v1/orders/*/modify", "/api/v1/orders/*/cancel").authenticated()
                         .anyRequest().denyAll())
                 .exceptionHandling(exceptions -> exceptions
                         .authenticationEntryPoint(unauthorizedHandler())
@@ -93,6 +103,12 @@ public class SecurityConfig {
                         .accessDeniedHandler(accessDeniedHandler())
                         .jwt(Customizer.withDefaults()))
                 .build();
+    }
+
+    private static int waitingForConnection(DataSource dataSource) {
+        // The pool starts with its first connection; until then nothing can wait for it.
+        return dataSource instanceof HikariDataSource pool && pool.getHikariPoolMXBean() != null
+                ? pool.getHikariPoolMXBean().getThreadsAwaitingConnection() : 0;
     }
 
     private static org.springframework.security.web.AuthenticationEntryPoint unauthorizedHandler() {

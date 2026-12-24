@@ -31,9 +31,14 @@ export function BackendReadinessProvider({ children, service: injectedService })
         setState(service.getSnapshot());
         setConnectivityFailureListener(() => service.notifyConnectivityFailure());
         service.start();
+        const resume = () => { if (document.visibilityState === 'visible') service.resume(); };
+        window.addEventListener('online', resume);
+        document.addEventListener('visibilitychange', resume);
 
         return () => {
             unsubscribe();
+            window.removeEventListener('online', resume);
+            document.removeEventListener('visibilitychange', resume);
             pendingStopRef.current = true;
             queueMicrotask(() => {
                 // Survives React StrictMode setup -> cleanup -> setup in the same tick

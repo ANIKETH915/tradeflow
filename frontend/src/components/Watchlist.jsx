@@ -1,674 +1,220 @@
-import { useRef, useState } from 'react';
-import {
-    ArrowDownRight,
-    ArrowUpRight,
-    Bell,
-    BellRing,
-    Check,
-    Plus,
-    RefreshCw,
-    Star,
-    Trash2,
-} from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { ArrowUpDown, Bell, BellPlus, Check, Plus, Search, Star, Trash2 } from 'lucide-react';
 
-import ScrollableTable from './ScrollableTable.jsx';
-import { isConnectivityFailure, isUncertain } from '../services/api.js';
-import { Loading, Notice } from './Feedback.jsx';
-import { normalizeAlertTarget, unreadAlertCount, watchlistApi } from '../services/watchlistApi.js';
-import { dateTime, inr, pct, tone } from '../utils/format.js';
+import AlertTarget from './AlertTarget.jsx';
+import { Notice } from './Feedback.jsx';
+import { Modal } from './Explain.jsx';
+import StockMark from './landing/StockMark.jsx';
+import { Price, Spark } from './overview/Markets.jsx';
+import { PageHead, Segment, useNote } from './PageParts.jsx';
+import PriceHistory from './PriceHistory.jsx';
+import StockHeader from './StockHeader.jsx';
+import useMedia from '../hooks/useMedia.js';
+import { dayMove, useRecentPrices } from '../hooks/useOverview.js';
+import { RANGES, useChartHistory, useWatchActions } from '../hooks/useTradingDesk.js';
+import { normalizeAlertTarget, unreadAlertCount } from '../services/watchlistApi.js';
+import { movementOf } from '../utils/chartView.js';
+import { dateTime, inr, pct, signedMoney, tone } from '../utils/format.js';
+import { distanceTo } from '../utils/priceLevels.js';
 
-export default function Watchlist({ token, stocks, state, backendReady = true, onSelect, onLogout }) {
-    const [itemSymbol, setItemSymbol] = useState('');
-    const [alertSymbol, setAlertSymbol] = useState('');
-    const [direction, setDirection] = useState('ABOVE');
-    const [target, setTarget] = useState('');
-    const [working, setWorking] = useState(false);
-    const [message, setMessage] = useState('');
-    const [failure, setFailure] = useState('');
-    const lock = useRef(false);
+const amountOf = stock => dayMove(stock)?.percent ?? 0;
+const SORTS = {
+    name: ['Name, A to Z', (a, b) => a.companyName.localeCompare(b.companyName)],
+    price: ['Highest price', (a, b) => b.price - a.price],
+    rise: ['Biggest rise', (a, b) => amountOf(b) - amountOf(a)],
+    fall: ['Biggest fall', (a, b) => amountOf(a) - amountOf(b)],
+};
 
-    const items = state.snapshot?.items ?? [];
-    const alerts = state.snapshot?.alerts ?? [];
-    const activeAlerts = alerts.filter((alert) => !alert.triggeredAt);
-    const triggeredAlerts = alerts
-        .filter((alert) => Boolean(alert.triggeredAt))
-        .sort((a, b) => Date.parse(b.triggeredAt) - Date.parse(a.triggeredAt));
-    const unreadCount = unreadAlertCount(alerts);
+function StockRow({ stock, prices, alerts, selected, disabled, onSelect, onToggle }) {
+    const move = dayMove(stock);
+    return (
+        <li data-selected={selected || undefined}>
+            <button type="button" className="mk-stock" aria-pressed={selected} onClick={() => onSelect(stock.symbol)}>
+                <StockMark symbol={stock.symbol} />
+                <span className="ov-company"><b>{stock.companyName}</b><small>{stock.symbol}{alerts > 0 && <em><Bell aria-hidden="true" />{alerts}<span className="sr-only"> active {alerts === 1 ? 'alert' : 'alerts'}</span></em>}</small></span>
+                <Spark prices={prices} />
+                <span className="mk-stock-price"><Price value={stock.price} />
+                    <small className={tone(move?.amount)}>{move ? `${signedMoney(move.amount)} (${pct(move.percent)})` : 'No history yet'}</small></span>
+            </button>
+            <button type="button" className="mk-star" aria-pressed="true" disabled={disabled} title="Remove from watchlist" aria-label={`Remove ${stock.companyName} from watchlist`} onClick={() => onToggle(stock)}><Star aria-hidden="true" /></button>
+        </li>
+    );
+}
 
-    const available = stocks.filter((stock) => !items.some((item) => item.symbol === stock.symbol));
-    const chosenItem = available.some((stock) => stock.symbol === itemSymbol)
-        ? itemSymbol
-        : available[0]?.symbol ?? '';
-    const chosenAlert = stocks.some((stock) => stock.symbol === alertSymbol)
-        ? alertSymbol
-        : stocks[0]?.symbol ?? '';
-    const selectedQuote = stocks.find((stock) => stock.symbol === chosenAlert);
-    const disabled = !backendReady || working || !state.snapshot;
+/** Every simulated stock, each with one button that saves or removes it. */
+function StockPicker({ stocks, watch, onPick }) {
+    return (
+        <ul className="wl-pick">
+            {stocks.map(stock => {
+                const saved = watch.has(stock.symbol);
+                return (
+                    <li key={stock.symbol}>
+                        <StockMark symbol={stock.symbol} />
+                        <span className="ov-company"><b>{stock.companyName}</b><small>{stock.symbol} · {inr(stock.price)}</small></span>
+                        <button type="button" className="mk-tool" aria-pressed={saved} disabled={watch.disabled} aria-label={saved ? `Remove ${stock.companyName}` : `Add ${stock.companyName}`}
+                            onClick={() => { watch.toggle(stock); if (!saved) onPick(stock.symbol); }}>{saved ? <><Check aria-hidden="true" />Saved</> : <><Plus aria-hidden="true" />Add</>}</button>
+                    </li>
+                );
+            })}
+        </ul>
+    );
+}
 
-    async function mutate(action, success, after) {
-        if (!backendReady || lock.current || disabled) {
-            return;
-        }
-        lock.current = true;
-        setWorking(true);
-        setMessage('');
-        setFailure('');
-        let loggedOut = false;
-        let hitConnectivity = false;
-        try {
-            await action();
-            setMessage(success);
-            after?.();
-        } catch (error) {
-            if (error.status === 401 && onLogout) {
-                loggedOut = true;
-                onLogout('Your session expired. Please sign in again.');
-                return;
-            }
-            hitConnectivity = isConnectivityFailure(error);
-            setFailure(
-                error.message +
-                    (isUncertain(error) ? ' Refresh to check whether the change was saved.' : '')
-            );
-        } finally {
-            if (!loggedOut && !hitConnectivity) state.reload();
-            lock.current = false;
-            setWorking(false);
-        }
+function AddStock({ stocks, watch, onPick, onClose }) {
+    const [query, setQuery] = useState('');
+    const term = query.trim().toLowerCase();
+    const found = stocks.filter(stock => `${stock.symbol} ${stock.companyName}`.toLowerCase().includes(term));
+    return (
+        <Modal title="Add a stock" className="pg-sheet" onClose={onClose}>
+            <div className="mk-find wl-find"><label><Search aria-hidden="true" /><input type="search" aria-label="Search all stocks" placeholder="Search by name or symbol" value={query} onChange={event => setQuery(event.target.value)} /></label></div>
+            {found.length ? <StockPicker stocks={found} watch={watch} onPick={onPick} /> : <p className="mk-empty">No stock matches your search.</p>}
+        </Modal>
+    );
+}
+
+function AlertCentre({ watch, stocks, selectedId, onPick }) {
+    const [tab, setTab] = useState('active');
+    const active = watch.alerts.filter(alert => !alert.triggeredAt);
+    const reached = watch.alerts.filter(alert => alert.triggeredAt).sort((a, b) => Date.parse(b.triggeredAt) - Date.parse(a.triggeredAt));
+    const unread = unreadAlertCount(watch.alerts);
+    const stockOf = alert => stocks.find(stock => stock.symbol === alert.symbol);
+    const away = alert => {
+        const stock = stockOf(alert);
+        return stock ? distanceTo(stock.price, alert.targetPrice, alert.direction === 'ABOVE') : null;
+    };
+    const rows = tab === 'active' ? active.map(alert => [alert, away(alert)]).sort((a, b) => Math.abs(a[1]?.percent ?? 1e9) - Math.abs(b[1]?.percent ?? 1e9)) : reached.map(alert => [alert]);
+    return (
+        <section className="mk-card pg-card wl-alerts" aria-labelledby="wl-alerts">
+            <header className="mk-panel-title">
+                <h2 id="wl-alerts">Alert centre{unread > 0 && <mark>{unread} new</mark>}</h2>
+                <Segment label="Alerts to show" value={tab} onChange={setTab} options={[['active', `Active (${active.length})`], ['reached', `Reached (${reached.length})`]]} />
+            </header>
+            {!watch.ready ? <p className="mk-empty">{watch.error || 'Loading your price alerts…'}</p> : !rows.length ? (
+                <div className="pg-blank"><Bell aria-hidden="true" /><p>{tab === 'active' ? 'No alerts are waiting. Pick a stock and set a target to hear when its price gets there.' : 'Alerts move here once their target is reached.'}</p></div>
+            ) : (
+                <ul>
+                    {rows.map(([alert, distance]) => {
+                        const name = stockOf(alert)?.companyName ?? alert.symbol;
+                        const fresh = Boolean(alert.triggeredAt) && !alert.acknowledgedAt;
+                        return (
+                            <li key={alert.id} data-selected={alert.id === selectedId || undefined} data-new={fresh || undefined}>
+                                <button type="button" className="wl-alert" onClick={() => onPick(alert)} aria-label={`Show ${name} alert at ${inr(alert.targetPrice)}`}>
+                                    <StockMark symbol={alert.symbol} />
+                                    <span className="ov-company"><b>{name}</b><small>{alert.direction === 'ABOVE' ? 'At or above' : 'At or below'} {inr(alert.targetPrice)}</small></span>
+                                    <span className="wl-away">
+                                        {alert.triggeredAt ? <><b>{inr(alert.triggeredPrice)}</b><small>{dateTime(alert.triggeredAt)}</small></>
+                                            : distance && <><b>{distance.met ? 'Checking' : `${inr(Math.abs(distance.amount))} to go`}</b><small>{pct(distance.percent)}, now {inr(stockOf(alert).price)}</small></>}
+                                    </span>
+                                </button>
+                                {fresh && <button type="button" className="mk-star" title="Mark as read" aria-label={`Mark ${name} alert as read`} disabled={watch.disabled} onClick={() => watch.readAlert(alert.id)}><Check aria-hidden="true" /></button>}
+                                <button type="button" className="mk-star" title="Remove alert" aria-label={`Remove ${name} alert`} disabled={watch.disabled} onClick={() => watch.removeAlert(alert.id)}><Trash2 aria-hidden="true" /></button>
+                            </li>
+                        );
+                    })}
+                </ul>
+            )}
+        </section>
+    );
+}
+
+export default function Watchlist({ token, stocks, state, symbol, view, onView, updatedAt, backendReady, onTrade, onLogout, tools }) {
+    const [toast, notify] = useNote();
+    const watch = useWatchActions({ token, watchlist: state, backendReady, onLogout, notify });
+    const recent = useRecentPrices(stocks, backendReady);
+    const wide = useMedia('(min-width: 900px)');
+    const [chosen, setChosen] = useState('');
+    const [draft, setDraft] = useState(null);
+    const [dialog, setDialog] = useState(null);
+    const [query, setQuery] = useState('');
+    const [filter, setFilter] = useState('all');
+    const [sort, setSort] = useState('name');
+    const main = useRef(null);
+
+    const saved = stocks.filter(stock => watch.has(stock.symbol));
+    const stock = stocks.find(item => item.symbol === chosen) ?? saved.find(item => item.symbol === symbol) ?? saved[0]
+        ?? stocks.find(item => item.symbol === symbol) ?? stocks[0];
+    const simple = { ...view, mode: 'simple' };
+    const range = RANGES.find(item => item.key === view.range);
+    const chart = useChartHistory({ symbol: stock?.symbol, range: view.range, interval: view.interval, updatedAt, backendReady });
+
+    useEffect(() => {
+        if (dialog === 'alert' && wide) setDialog(null);
+    }, [dialog, wide]);
+
+    if (!stock) return <p className="mk-empty">Stock prices are unavailable right now. Use Refresh to try again.</p>;
+
+    const active = watch.alerts.filter(alert => !alert.triggeredAt);
+    const own = active.filter(alert => alert.symbol === stock.symbol).sort((a, b) => Math.abs(a.targetPrice - stock.price) - Math.abs(b.targetPrice - stock.price));
+    const blank = { symbol: stock.symbol, id: null, direction: 'ABOVE', target: '' };
+    const fromAlert = alert => ({ symbol: alert.symbol, id: alert.id, direction: alert.direction, target: Number(alert.targetPrice).toFixed(2) });
+    const current = draft?.symbol === stock.symbol && (draft.id === null || own.some(alert => alert.id === draft.id)) ? draft : own[0] ? fromAlert(own[0]) : blank;
+    const target = Number(normalizeAlertTarget(current.target));
+    const levels = [
+        ...own.filter(alert => alert.id !== current.id).map(alert => ({ key: alert.id, label: 'Alert', price: Number(alert.targetPrice), tone: 'alert' })),
+        ...(target > 0 ? [{
+            key: 'draft', label: current.id ? 'Alert target' : 'New alert', price: target, tone: 'alert',
+            onMove: next => setDraft({ ...current, target: next, direction: Number(next) >= stock.price ? 'ABOVE' : 'BELOW' }),
+        }] : []),
+    ];
+
+    const term = query.trim().toLowerCase();
+    const rows = saved.filter(item => `${item.symbol} ${item.companyName}`.toLowerCase().includes(term))
+        .filter(item => filter === 'all' || (filter === 'up' ? amountOf(item) > 0 : amountOf(item) < 0)).sort(SORTS[sort][1]);
+    const counts = [saved.length, saved.filter(item => amountOf(item) > 0).length, saved.filter(item => amountOf(item) < 0).length];
+
+    function pick(next, scroll = true) {
+        setChosen(next);
+        if (scroll && !wide) requestAnimationFrame(() => main.current?.scrollIntoView({ block: 'start', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' }));
     }
-
-    function addItem(event) {
-        event.preventDefault();
-        if (chosenItem) {
-            mutate(() => watchlistApi.add(token, chosenItem), `${chosenItem} saved.`);
-        }
+    function openTarget(next = blank) {
+        setDraft(next);
+        if (wide) requestAnimationFrame(() => document.getElementById('wl-target')?.focus());
+        else setDialog('alert');
     }
-
-    function createAlert(event) {
-        event.preventDefault();
-        const price = normalizeAlertTarget(target);
-        if (!price || !chosenAlert) {
-            setMessage('');
-            setFailure('Enter a positive target price with no more than two decimal places.');
-            return;
-        }
-        mutate(
-            () =>
-                watchlistApi.createAlert(token, {
-                    symbol: chosenAlert,
-                    direction,
-                    targetPrice: price,
-                }),
-            'Price alert saved.',
-            () => setTarget('')
-        );
-    }
+    const targetPanel = props => <AlertTarget key={`${stock.symbol}:${current.id}`} {...{ stock, watch }} draft={current} saved={own.find(alert => alert.id === current.id)} onDraft={setDraft}
+        onNew={() => openTarget()} onSaved={next => { setDraft(next); setDialog(null); }} {...props} />;
 
     return (
-        <div className="min-w-0">
-            {(failure || state.error || message) && (
-                <div className="mb-3 grid gap-2">
-                    <Notice error>{failure || state.error}</Notice>
-                    <Notice>{message}</Notice>
+        <div className="mk pg">
+            <PageHead title="Watchlist & Alerts" text="Follow the stocks you care about and hear when they reach your price." tools={tools}>
+                <button type="button" className="ov-button" disabled={!watch.ready} onClick={() => setDialog('add')}><Plus aria-hidden="true" />Add stock</button>
+                <button type="button" className="ov-button ov-primary" disabled={!watch.ready} onClick={() => openTarget()}><BellPlus aria-hidden="true" />Set price alert</button>
+            </PageHead>
+            <Notice error>{state.error}</Notice>
+            <div className="wl-layout">
+                <section className="mk-card mk-watch wl-list" aria-labelledby="wl-list">
+                    <header className="mk-panel-title"><div><h2 id="wl-list">My watchlist <span>{watch.ready ? saved.length : ''}</span></h2><p>Change over the past 24 hours</p></div></header>
+                    {!watch.ready ? <div className={watch.error ? 'mk-empty' : 'ov-bone wl-bone'} role="status">{watch.error ? 'Your watchlist could not be loaded. Use Refresh to try again.' : <span className="sr-only">Loading your watchlist</span>}</div>
+                        : !saved.length ? (
+                            <div className="wl-start"><p>Save a stock to keep its price, trend and alerts in one place.</p><StockPicker stocks={stocks} watch={watch} onPick={next => pick(next, false)} /></div>
+                        ) : (
+                            <>
+                                <div className="mk-find">
+                                    <label><Search aria-hidden="true" /><input type="search" aria-label="Search your watchlist" placeholder="Name or symbol" value={query} onChange={event => setQuery(event.target.value)} /></label>
+                                    <label className="mk-sort" title={`Sorted by ${SORTS[sort][0].toLowerCase()}`}><ArrowUpDown aria-hidden="true" />
+                                        <select aria-label="Sort your watchlist" value={sort} onChange={event => setSort(event.target.value)}>{Object.entries(SORTS).map(([key, [label]]) => <option key={key} value={key}>{label}</option>)}</select>
+                                    </label>
+                                </div>
+                                <Segment className="mk-wide" label="Stocks to show" value={filter} onChange={setFilter} options={[['all', `All (${counts[0]})`], ['up', `Gainers (${counts[1]})`], ['down', `Losers (${counts[2]})`]]} />
+                                {rows.length ? (
+                                    <ul className="mk-stocks" aria-label="My watchlist">
+                                        {rows.map(item => <StockRow key={item.symbol} stock={item} prices={recent[item.symbol] ?? []} alerts={active.filter(alert => alert.symbol === item.symbol).length}
+                                            selected={item.symbol === stock.symbol} disabled={watch.disabled} onSelect={pick} onToggle={watch.toggle} />)}
+                                    </ul>
+                                ) : <p className="mk-empty">{term ? 'No saved stock matches your search.' : filter === 'up' ? 'None of your stocks are up over the past 24 hours.' : 'None of your stocks are down over the past 24 hours.'}</p>}
+                            </>
+                        )}
+                </section>
+                <div className="pg-main" ref={main}>
+                    <StockHeader stock={stock} rangeName={range.name} movement={(view.range === '1D' && dayMove(stock)) || movementOf(chart.data, stock.price, range.seconds)} watch={watch} onAlert={() => openTarget()} onTrade={() => onTrade(stock.symbol)} />
+                    <PriceHistory stock={stock} chart={chart} view={simple} onChange={onView} backendReady={backendReady} levels={levels} />
+                    <section className="mk-card pg-card" aria-label="Distance to target">{watch.ready ? targetPanel() : <p className="mk-empty">Loading your price alerts…</p>}</section>
                 </div>
-            )}
-
-            {/* Compact Summary Strip */}
-            <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-rule bg-panel px-4 py-2.5">
-                <div className="flex flex-wrap items-center gap-x-5 gap-y-2 text-xs">
-                    <span className="inline-flex items-center gap-2 text-secondary">
-                        <Star size={14} className="text-action" aria-hidden="true" />
-                        <strong className="text-sm font-semibold tabular-nums text-ink">
-                            {items.length}
-                        </strong>
-                        <span>saved stocks</span>
-                    </span>
-                    <span className="hidden h-4 w-px bg-rule sm:inline-block" aria-hidden="true" />
-                    <span className="inline-flex items-center gap-2 text-secondary">
-                        <Bell
-                            size={14}
-                            className={unreadCount > 0 ? 'text-action' : 'text-secondary'}
-                            aria-hidden="true"
-                        />
-                        <strong
-                            className={`text-sm font-semibold tabular-nums ${
-                                unreadCount > 0 ? 'text-action' : 'text-ink'
-                            }`}
-                        >
-                            {unreadCount}
-                        </strong>
-                        <span>unread alerts</span>
-                    </span>
-                    <span className="hidden h-4 w-px bg-rule sm:inline-block" aria-hidden="true" />
-                    <span className="inline-flex items-center gap-2 text-secondary">
-                        <BellRing size={14} className="text-secondary" aria-hidden="true" />
-                        <strong className="text-sm font-semibold tabular-nums text-ink">
-                            {activeAlerts.length}
-                        </strong>
-                        <span>active rules</span>
-                    </span>
-                </div>
-
-                <button
-                    type="button"
-                    className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-rule bg-panel px-3 py-1.5 text-xs font-medium text-ink transition-colors hover:bg-raised disabled:opacity-50"
-                    disabled={!backendReady || working || state.loading || state.refreshing}
-                    onClick={() => {
-                        if (backendReady) state.reload();
-                    }}
-                >
-                    <RefreshCw
-                        size={14}
-                        className={state.loading || state.refreshing ? 'spin' : ''}
-                        aria-hidden="true"
-                    />
-                    <span>Refresh</span>
-                </button>
+                <AlertCentre watch={watch} stocks={stocks} selectedId={current.id} onPick={alert => { pick(alert.symbol); setDraft(alert.triggeredAt ? null : fromAlert(alert)); }} />
             </div>
-
-            {!state.snapshot && state.loading ? (
-                <Loading label="Loading your watchlist…" />
-            ) : !state.snapshot ? (
-                <div className="rounded-xl border border-rule bg-panel px-5 py-8 text-center">
-                    <strong className="block text-sm font-semibold text-ink">
-                        Watchlist unavailable right now
-                    </strong>
-                    <p className="mt-1 text-xs text-secondary">
-                        Use Refresh above to reload your saved stocks and price alerts.
-                    </p>
-                </div>
-            ) : (
-                <div className="grid min-w-0 grid-cols-1 items-start gap-4 min-[1024px]:grid-cols-[minmax(0,63fr)_minmax(300px,37fr)]">
-                    {/* Left Column (~63%): My Watchlist + Active Alerts + Notification History */}
-                    <div className="grid min-w-0 gap-4">
-                        {/* My Watchlist */}
-                        <section className="panel min-w-0 overflow-hidden rounded-lg border border-rule bg-panel">
-                            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-rule px-4 py-3">
-                                <h2 className="text-sm font-semibold text-ink">My watchlist</h2>
-                                <span className="mode-tag">SIMULATED</span>
-                            </div>
-
-                            <form
-                                className="flex flex-wrap items-center gap-2 border-b border-rule bg-canvas/40 px-4 py-2.5"
-                                onSubmit={addItem}
-                            >
-                                <label htmlFor="watchlist-add-select" className="sr-only">
-                                    Add an instrument
-                                </label>
-                                <select
-                                    id="watchlist-add-select"
-                                    value={chosenItem}
-                                    disabled={disabled || !available.length}
-                                    onChange={(event) => setItemSymbol(event.target.value)}
-                                    className="min-h-9 min-w-[180px] flex-1 rounded-md border border-rule bg-canvas px-3 py-1.5 text-xs font-medium text-ink focus:border-action focus:outline-none sm:text-sm"
-                                >
-                                    {!available.length && (
-                                        <option value="">All supported instruments saved</option>
-                                    )}
-                                    {available.map((stock) => (
-                                        <option key={stock.symbol} value={stock.symbol}>
-                                            {stock.symbol} · {stock.companyName}
-                                        </option>
-                                    ))}
-                                </select>
-                                <button
-                                    type="submit"
-                                    className="inline-flex min-h-9 shrink-0 items-center justify-center gap-1.5 rounded-md bg-action px-3.5 py-1.5 text-xs font-semibold text-action-ink transition-opacity hover:opacity-90 disabled:opacity-50 sm:text-sm"
-                                    disabled={disabled || !chosenItem}
-                                >
-                                    <Plus size={15} aria-hidden="true" />
-                                    <span>Add</span>
-                                </button>
-                            </form>
-
-                            {items.length ? (
-                                <div className="min-w-0">
-                                    <ScrollableTable label="Watchlist quotes">
-                                        <table className="w-full border-collapse text-sm tabular-nums">
-                                            <thead>
-                                                <tr>
-                                                    <th scope="col" className="pl-4">Instrument</th>
-                                                    <th scope="col" className="right">Price (INR)</th>
-                                                    <th scope="col" className="right">Change</th>
-                                                    <th scope="col" className="pr-4 text-right">Actions</th>
-                                                </tr>
-                                            </thead>
-                                            <tbody>
-                                                {items.map((item) => {
-                                                    const change = Number(item.lastChangePercent);
-                                                    return (
-                                                        <tr
-                                                            key={item.symbol}
-                                                            className="transition-colors hover:bg-raised/55"
-                                                        >
-                                                            <td className="pl-4">
-                                                                <div className="flex items-center gap-2.5">
-                                                                    <span
-                                                                        className="grid h-7 w-7 shrink-0 place-items-center rounded bg-raised text-[10px] font-semibold text-action"
-                                                                        aria-hidden="true"
-                                                                    >
-                                                                        {item.symbol.slice(0, 2)}
-                                                                    </span>
-                                                                    <div className="min-w-0">
-                                                                        <strong className="block text-sm font-semibold text-ink">
-                                                                            {item.symbol}
-                                                                        </strong>
-                                                                        <small className="block truncate text-xs text-secondary">
-                                                                            {item.companyName}
-                                                                        </small>
-                                                                    </div>
-                                                                </div>
-                                                            </td>
-                                                            <td className="right number font-semibold text-ink">
-                                                                {inr(item.price)}
-                                                            </td>
-                                                            <td
-                                                                className={`right number font-medium ${tone(
-                                                                    item.lastChangePercent
-                                                                )}`}
-                                                            >
-                                                                <span className="inline-flex items-center justify-end gap-0.5">
-                                                                    {change < 0 ? (
-                                                                        <ArrowDownRight size={13} aria-hidden="true" />
-                                                                    ) : change > 0 ? (
-                                                                        <ArrowUpRight size={13} aria-hidden="true" />
-                                                                    ) : null}
-                                                                    {pct(item.lastChangePercent)}
-                                                                </span>
-                                                            </td>
-                                                            <td className="pr-4 text-right">
-                                                                <div className="inline-flex items-center justify-end gap-1">
-                                                                    <button
-                                                                        type="button"
-                                                                        className="grid h-8 w-8 place-items-center rounded-md border border-transparent text-secondary transition-colors hover:border-rule hover:bg-canvas hover:text-action"
-                                                                        aria-label={`Set price alert for ${item.symbol}`}
-                                                                        title={`Set alert for ${item.symbol}`}
-                                                                        onClick={() => setAlertSymbol(item.symbol)}
-                                                                    >
-                                                                        <Bell size={15} aria-hidden="true" />
-                                                                    </button>
-                                                                    <button
-                                                                        type="button"
-                                                                        className="inline-flex min-h-8 items-center gap-1 rounded-md border border-rule bg-canvas px-2 text-xs font-medium text-ink transition-colors hover:border-action/50 hover:bg-raised hover:text-action"
-                                                                        aria-label={`Trade ${item.symbol}`}
-                                                                        onClick={() => onSelect(item.symbol)}
-                                                                    >
-                                                                        <span className="hidden sm:inline">Trade</span>
-                                                                        <ArrowUpRight size={13} aria-hidden="true" />
-                                                                    </button>
-                                                                    <button
-                                                                        type="button"
-                                                                        className="grid h-8 w-8 place-items-center rounded-md border border-transparent text-secondary transition-colors hover:border-rule hover:bg-canvas hover:text-[var(--bad)] disabled:opacity-50"
-                                                                        aria-label={`Remove ${item.symbol} from watchlist`}
-                                                                        disabled={disabled}
-                                                                        onClick={() =>
-                                                                            mutate(
-                                                                                () =>
-                                                                                    watchlistApi.remove(
-                                                                                        token,
-                                                                                        item.symbol
-                                                                                    ),
-                                                                                `${item.symbol} removed.`
-                                                                            )
-                                                                        }
-                                                                    >
-                                                                        <Trash2 size={14} aria-hidden="true" />
-                                                                    </button>
-                                                                </div>
-                                                            </td>
-                                                        </tr>
-                                                    );
-                                                })}
-                                            </tbody>
-                                        </table>
-                                    </ScrollableTable>
-                                </div>
-                            ) : (
-                                <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-6 text-xs text-secondary">
-                                    <div className="flex items-center gap-3">
-                                        <span className="grid h-9 w-9 shrink-0 place-items-center rounded-lg border border-rule bg-canvas text-action">
-                                            <Star size={16} aria-hidden="true" />
-                                        </span>
-                                        <div>
-                                            <strong className="block text-sm font-semibold text-ink">
-                                                No saved stocks yet
-                                            </strong>
-                                            <p className="mt-0.5">
-                                                Select an instrument above and click Add to follow simulated quotes here.
-                                            </p>
-                                        </div>
-                                    </div>
-                                </div>
-                            )}
-                        </section>
-
-                        {/* Active Alerts */}
-                        <section className="panel min-w-0 overflow-hidden rounded-lg border border-rule bg-panel">
-                            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-rule px-4 py-3">
-                                <div className="flex items-center gap-2">
-                                    <h2 className="text-sm font-semibold text-ink">Active alerts</h2>
-                                    <span className="rounded border border-rule bg-raised px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-secondary">
-                                        {activeAlerts.length} monitoring
-                                    </span>
-                                </div>
-                                <span className="font-mono text-[11px] tabular-nums text-secondary">
-                                    {alerts.length} / 50 alerts
-                                </span>
-                            </div>
-
-                            {activeAlerts.length ? (
-                                <div className="divide-y divide-rule">
-                                    {activeAlerts.map((alert) => {
-                                        const isAbove = alert.direction === 'ABOVE';
-                                        return (
-                                            <div
-                                                key={alert.id}
-                                                className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 text-xs transition-colors hover:bg-raised/45"
-                                            >
-                                                <div className="flex min-w-0 items-center gap-2.5">
-                                                    <strong className="text-sm font-semibold text-ink">
-                                                        {alert.symbol}
-                                                    </strong>
-                                                    <span
-                                                        className={`inline-flex items-center gap-1 rounded px-2 py-0.5 font-mono text-[11px] font-medium ${
-                                                            isAbove
-                                                                ? 'bg-action/12 text-action'
-                                                                : 'bg-[var(--bad)]/12 text-[var(--bad)]'
-                                                        }`}
-                                                    >
-                                                        {isAbove ? (
-                                                            <ArrowUpRight size={12} aria-hidden="true" />
-                                                        ) : (
-                                                            <ArrowDownRight size={12} aria-hidden="true" />
-                                                        )}
-                                                        {isAbove ? 'At or above' : 'At or below'}
-                                                    </span>
-                                                </div>
-
-                                                <div className="flex items-center gap-3 tabular-nums">
-                                                    <strong className="text-sm font-semibold text-ink">
-                                                        {inr(alert.targetPrice)}
-                                                    </strong>
-                                                    <span className="rounded border border-rule bg-canvas px-2 py-0.5 text-[11px] text-secondary">
-                                                        Monitoring
-                                                    </span>
-                                                    <button
-                                                        type="button"
-                                                        className="grid h-8 w-8 place-items-center rounded-md text-secondary transition-colors hover:bg-canvas hover:text-[var(--bad)] disabled:opacity-50"
-                                                        aria-label={`Delete ${alert.symbol} price alert`}
-                                                        disabled={disabled}
-                                                        onClick={() =>
-                                                            mutate(
-                                                                () =>
-                                                                    watchlistApi.removeAlert(
-                                                                        token,
-                                                                        alert.id
-                                                                    ),
-                                                                'Alert removed.'
-                                                            )
-                                                        }
-                                                    >
-                                                        <Trash2 size={14} aria-hidden="true" />
-                                                    </button>
-                                                </div>
-                                            </div>
-                                        );
-                                    })}
-                                </div>
-                            ) : (
-                                <p className="px-4 py-5 text-xs text-secondary">
-                                    No active price alerts. Use <strong className="text-ink">Create price alert</strong> to monitor a target price.
-                                </p>
-                            )}
-                        </section>
-
-                        {/* Notification History */}
-                        <section className="panel min-w-0 overflow-hidden rounded-lg border border-rule bg-panel">
-                            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-rule px-4 py-3">
-                                <div className="flex items-center gap-2">
-                                    <h2 className="text-sm font-semibold text-ink">
-                                        Notification history
-                                    </h2>
-                                    {unreadCount > 0 && (
-                                        <span className="rounded bg-action/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-action">
-                                            {unreadCount} unread
-                                        </span>
-                                    )}
-                                </div>
-                                <span className="text-[11px] text-secondary">
-                                    Newest triggered first
-                                </span>
-                            </div>
-
-                            {triggeredAlerts.length ? (
-                                <div className="divide-y divide-rule">
-                                    {triggeredAlerts.map((alert) => {
-                                        const isUnread = !alert.acknowledgedAt;
-                                        return (
-                                            <div
-                                                key={alert.id}
-                                                className={`flex flex-wrap items-center justify-between gap-3 border-l-2 px-4 py-2.5 text-xs transition-colors ${
-                                                    isUnread
-                                                        ? 'border-l-action bg-raised/55'
-                                                        : 'border-l-transparent bg-panel hover:bg-raised/35'
-                                                }`}
-                                            >
-                                                <div className="min-w-0">
-                                                    <div className="flex flex-wrap items-center gap-2">
-                                                        <strong className="text-sm font-semibold text-ink">
-                                                            {alert.symbol}
-                                                        </strong>
-                                                        <span className="font-mono text-[11px] text-secondary">
-                                                            {alert.direction === 'ABOVE' ? '≥' : '≤'}{' '}
-                                                            {inr(alert.targetPrice)}
-                                                        </span>
-                                                        <span
-                                                            className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${
-                                                                isUnread
-                                                                    ? 'bg-action/15 text-action'
-                                                                    : 'border border-rule text-secondary'
-                                                            }`}
-                                                        >
-                                                            {isUnread ? 'Unread' : 'Read'}
-                                                        </span>
-                                                    </div>
-                                                    <p className="mt-0.5 text-[11px] tabular-nums text-secondary">
-                                                        Triggered at{' '}
-                                                        <strong className="font-semibold text-ink">
-                                                            {inr(alert.triggeredPrice)}
-                                                        </strong>{' '}
-                                                        · {dateTime(alert.triggeredAt)}
-                                                    </p>
-                                                </div>
-
-                                                <div className="flex shrink-0 items-center gap-1.5">
-                                                    {isUnread && (
-                                                        <button
-                                                            type="button"
-                                                            className="inline-flex min-h-8 items-center gap-1 rounded-md border border-action/40 bg-canvas px-2.5 py-1 text-xs font-semibold text-action transition-colors hover:bg-action hover:text-action-ink disabled:opacity-50"
-                                                            disabled={disabled}
-                                                            onClick={() =>
-                                                                mutate(
-                                                                    () =>
-                                                                        watchlistApi.acknowledge(
-                                                                            token,
-                                                                            alert.id
-                                                                        ),
-                                                                    'Alert marked as read.'
-                                                                )
-                                                            }
-                                                        >
-                                                            <Check size={13} aria-hidden="true" />
-                                                            <span>Mark read</span>
-                                                        </button>
-                                                    )}
-                                                    <button
-                                                        type="button"
-                                                        className="grid h-8 w-8 place-items-center rounded-md text-secondary transition-colors hover:bg-canvas hover:text-[var(--bad)] disabled:opacity-50"
-                                                        aria-label={`Delete ${alert.symbol} price alert`}
-                                                        disabled={disabled}
-                                                        onClick={() =>
-                                                            mutate(
-                                                                () =>
-                                                                    watchlistApi.removeAlert(
-                                                                        token,
-                                                                        alert.id
-                                                                    ),
-                                                                'Alert removed.'
-                                                            )
-                                                        }
-                                                    >
-                                                        <Trash2 size={14} aria-hidden="true" />
-                                                    </button>
-                                                </div>
-                                            </div>
-                                        );
-                                    })}
-                                </div>
-                            ) : (
-                                <p className="px-4 py-5 text-xs text-secondary">
-                                    No triggered notifications yet. Alerts will appear here chronologically when simulated quotes meet your target.
-                                </p>
-                            )}
-                        </section>
-                    </div>
-
-                    {/* Right Column (~37%): Create Price Alert */}
-                    <section className="panel min-w-0 overflow-hidden rounded-lg border border-rule bg-panel min-[1024px]:sticky min-[1024px]:top-4">
-                        <div className="flex items-center justify-between gap-2 border-b border-rule px-4 py-3">
-                            <h2 className="text-sm font-semibold text-ink">Create price alert</h2>
-                            <Bell size={16} className="text-action" aria-hidden="true" />
-                        </div>
-
-                        <form className="grid gap-3.5 p-4" onSubmit={createAlert}>
-                            <div className="grid gap-1.5">
-                                <label
-                                    htmlFor="alert-instrument"
-                                    className="text-xs font-semibold text-ink"
-                                >
-                                    Instrument
-                                </label>
-                                <select
-                                    id="alert-instrument"
-                                    value={chosenAlert}
-                                    disabled={disabled || !stocks.length}
-                                    onChange={(event) => setAlertSymbol(event.target.value)}
-                                    className="min-h-9 w-full min-w-0 rounded-md border border-rule bg-canvas px-3 py-1.5 text-sm font-medium text-ink focus:border-action focus:outline-none"
-                                >
-                                    {!stocks.length && <option value="">No quotes available</option>}
-                                    {stocks.map((stock) => (
-                                        <option key={stock.symbol} value={stock.symbol}>
-                                            {stock.symbol} · {stock.companyName}
-                                        </option>
-                                    ))}
-                                </select>
-                            </div>
-
-                            <div className="flex items-center justify-between gap-2 rounded-md border border-rule bg-canvas/70 px-3 py-2 text-xs">
-                                <span className="text-secondary">Current simulated price</span>
-                                <span className="flex items-center gap-2 tabular-nums">
-                                    <strong className="text-sm font-semibold text-ink">
-                                        {selectedQuote ? inr(selectedQuote.price) : '—'}
-                                    </strong>
-                                    {selectedQuote && (
-                                        <span
-                                            className={`font-medium ${tone(
-                                                selectedQuote.lastChangePercent
-                                            )}`}
-                                        >
-                                            {pct(selectedQuote.lastChangePercent)}
-                                        </span>
-                                    )}
-                                </span>
-                            </div>
-
-                            <div className="grid gap-1.5">
-                                <span className="text-xs font-semibold text-ink">
-                                    Trigger condition
-                                </span>
-                                <div
-                                    role="group"
-                                    aria-label="Alert trigger condition"
-                                    className="grid grid-cols-2 gap-1 rounded-md border border-rule bg-canvas p-1"
-                                >
-                                    <button
-                                        type="button"
-                                        aria-pressed={direction === 'ABOVE'}
-                                        disabled={disabled}
-                                        onClick={() => setDirection('ABOVE')}
-                                        className={`inline-flex min-h-8 items-center justify-center gap-1 rounded text-xs font-semibold transition-colors ${
-                                            direction === 'ABOVE'
-                                                ? 'border border-action/50 bg-action/15 text-action'
-                                                : 'text-secondary hover:text-ink'
-                                        }`}
-                                    >
-                                        <ArrowUpRight size={13} aria-hidden="true" />
-                                        At or above
-                                    </button>
-                                    <button
-                                        type="button"
-                                        aria-pressed={direction === 'BELOW'}
-                                        disabled={disabled}
-                                        onClick={() => setDirection('BELOW')}
-                                        className={`inline-flex min-h-8 items-center justify-center gap-1 rounded text-xs font-semibold transition-colors ${
-                                            direction === 'BELOW'
-                                                ? 'border border-loss/50 bg-loss/15 text-loss'
-                                                : 'text-secondary hover:text-ink'
-                                        }`}
-                                    >
-                                        <ArrowDownRight size={13} aria-hidden="true" />
-                                        At or below
-                                    </button>
-                                </div>
-                            </div>
-
-                            <div className="grid gap-1.5">
-                                <label
-                                    htmlFor="alert-target-price"
-                                    className="text-xs font-semibold text-ink"
-                                >
-                                    Target price (INR)
-                                </label>
-                                <div className="flex min-h-10 items-center rounded-md border border-rule bg-canvas px-3 transition-colors focus-within:border-action focus-within:ring-2 focus-within:ring-action/20">
-                                    <span className="mr-1.5 text-sm text-secondary" aria-hidden="true">
-                                        ₹
-                                    </span>
-                                    <input
-                                        id="alert-target-price"
-                                        type="text"
-                                        inputMode="decimal"
-                                        value={target}
-                                        maxLength={20}
-                                        disabled={disabled}
-                                        placeholder={
-                                            selectedQuote
-                                                ? Number(selectedQuote.price).toFixed(2)
-                                                : '18000.00'
-                                        }
-                                        required
-                                        onChange={(event) => setTarget(event.target.value)}
-                                        className="w-full min-w-0 bg-transparent py-1.5 text-sm font-medium tabular-nums text-ink placeholder:text-secondary/65 focus:outline-none"
-                                    />
-                                </div>
-                            </div>
-
-                            <button
-                                className="inline-flex min-h-10 w-full items-center justify-center gap-2 rounded-md bg-action px-4 py-2 text-sm font-semibold text-action-ink transition-opacity hover:opacity-90 disabled:opacity-50"
-                                type="submit"
-                                disabled={disabled || !chosenAlert}
-                            >
-                                <Bell size={15} aria-hidden="true" />
-                                <span>Save price alert</span>
-                            </button>
-
-                            <p className="text-[11px] leading-relaxed text-secondary">
-                                One-time in-app alerts use recorded simulated quotes. A condition
-                                already met triggers immediately. No order is placed.
-                            </p>
-                        </form>
-                    </section>
-                </div>
-            )}
+            {dialog === 'add' && <AddStock stocks={stocks} watch={watch} onPick={next => pick(next, false)} onClose={() => setDialog(null)} />}
+            {dialog === 'alert' && <Modal title={`Alert for ${stock.companyName}`} className="pg-sheet" onClose={() => setDialog(null)}>{targetPanel({ heading: false })}</Modal>}
+            {toast}
         </div>
     );
 }

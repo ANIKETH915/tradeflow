@@ -1,112 +1,53 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 
-const narrowScreen = '(max-width: 720px)';
-
-export default function useNavigationDrawer(sessionKey) {
-    const [narrow, setNarrow] = useState(() => matchMedia(narrowScreen).matches);
+/** The menu drawer: closed until asked for, and always laid over the page. */
+export default function useNavigationDrawer() {
     const [open, setOpen] = useState(false);
     const trigger = useRef(null);
-    const drawer = useRef(null);
+    const panel = useRef(null);
     const closeButton = useRef(null);
-    const restore = useRef(false);
-
-    useEffect(() => {
-        setOpen(false);
-        restore.current = false;
-    }, [sessionKey]);
-
-    useEffect(() => {
-        const query = matchMedia(narrowScreen);
-        let frame = 0;
-        function resize() {
-            cancelAnimationFrame(frame);
-            frame = requestAnimationFrame(() => {
-                if (query.matches === narrow) return;
-                if (query.matches && drawer.current?.contains(document.activeElement)) {
-                    restore.current = true;
-                }
-                setOpen(false);
-                setNarrow(query.matches);
-            });
-        }
-        query.addEventListener('change', resize);
-        return () => {
-            cancelAnimationFrame(frame);
-            query.removeEventListener('change', resize);
-        };
-    }, [narrow]);
+    const opener = useRef(null);
 
     useLayoutEffect(() => {
-        if (!open) {
-            if (restore.current) {
-                trigger.current?.focus();
-                restore.current = false;
-            }
-            return undefined;
-        }
+        if (!open) return undefined;
+        const { style } = document.body;
+        const previous = [style.overflow, style.paddingRight];
+        // Hold the width of the scrollbar so the page behind does not shift.
+        style.paddingRight = `${window.innerWidth - document.documentElement.clientWidth}px`;
+        style.overflow = 'hidden';
+        closeButton.current?.focus();
 
-        restore.current = false;
-
-        if (narrow) {
-            restore.current = true;
-            const previous = document.body.style.overflow;
-            document.body.style.overflow = 'hidden';
-            closeButton.current?.focus();
-
-            function handleMobileKey(event) {
-                if (event.key === 'Escape') {
-                    restore.current = true;
-                    setOpen(false);
-                    return;
-                }
-                if (event.key !== 'Tab' || !drawer.current) return;
-                const buttons = drawer.current.querySelectorAll('button:not(:disabled)');
-                const first = buttons[0];
-                const last = buttons[buttons.length - 1];
-                if (!first || !last) return;
-                if (document.activeElement === (event.shiftKey ? first : last)) {
-                    event.preventDefault();
-                    (event.shiftKey ? last : first).focus();
-                }
-            }
-
-            document.addEventListener('keydown', handleMobileKey);
-            return () => {
-                document.removeEventListener('keydown', handleMobileKey);
-                document.body.style.overflow = previous;
-            };
-        }
-
-        if (document.activeElement === trigger.current) {
-            const firstTarget = drawer.current?.querySelector(
-                '[aria-current="page"], nav button:not(:disabled)'
-            );
-            firstTarget?.focus();
-        }
-
-        function handleDesktopKey(event) {
+        function onKey(event) {
             if (event.key === 'Escape') {
-                if (drawer.current?.contains(document.activeElement)) {
-                    restore.current = true;
-                }
                 setOpen(false);
+                return;
+            }
+            if (event.key !== 'Tab' || !panel.current) return;
+            const buttons = panel.current.querySelectorAll('button:not(:disabled)');
+            const first = buttons[0];
+            const last = buttons[buttons.length - 1];
+            const inside = panel.current.contains(document.activeElement);
+            if (!inside || document.activeElement === (event.shiftKey ? first : last)) {
+                event.preventDefault();
+                (event.shiftKey ? last : first).focus();
             }
         }
 
-        document.addEventListener('keydown', handleDesktopKey);
+        document.addEventListener('keydown', onKey);
         return () => {
-            document.removeEventListener('keydown', handleDesktopKey);
+            document.removeEventListener('keydown', onKey);
+            [style.overflow, style.paddingRight] = previous;
+            // The button that opened the menu may be hidden after a resize.
+            const target = opener.current?.offsetParent ? opener.current : trigger.current;
+            requestAnimationFrame(() => target?.focus({ preventScroll: true }));
         };
-    }, [open, narrow]);
+    }, [open]);
 
-    function toggle() {
-        setOpen((current) => {
-            if (current && drawer.current?.contains(document.activeElement)) {
-                restore.current = true;
-            }
-            return !current;
-        });
+    const close = useCallback(() => setOpen(false), []);
+    function toggle(event) {
+        opener.current = event?.currentTarget ?? null;
+        setOpen(current => !current);
     }
 
-    return { narrow, open, setOpen, toggle, trigger, drawer, closeButton };
+    return { open, toggle, close, trigger, panel, closeButton };
 }

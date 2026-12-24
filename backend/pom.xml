@@ -127,4 +127,34 @@
         </plugins>
     </build>
 
+
+    <profiles>
+        <!-- Used by the Dockerfile. Works out the Spring configuration while building instead of at every start.
+             The values below only stand in for real ones; the server reads its own when it runs. -->
+        <profile>
+            <id>fast-start</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.springframework.boot</groupId>
+                        <artifactId>spring-boot-maven-plugin</artifactId>
+                        <executions>
+                            <execution>
+                                <id>process-aot</id>
+                                <goals><goal>process-aot</goal></goals>
+                                <configuration>
+                                    <jvmArguments>
+                                        -Dspring.datasource.url=jdbc:postgresql://build.invalid/none
+                                        -Dspring.datasource.username=none
+                                        -Dspring.datasource.password=none
+                                        -Dtradeflow.jwt.secret=none
+                                    </jvmArguments>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+    </profiles>
 </project>

@@ -9,6 +9,7 @@ import org.springframework.data.domain.Sort;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.server.ResponseStatusException;
 
@@ -33,7 +34,7 @@ public class PortfolioAnalyticsService {
         this.jdbc = jdbc;
     }
 
-    @Transactional
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public Analytics analytics(UUID traderId, String range) {
         int days = switch (range) {
             case "1D" -> 1;
@@ -41,7 +42,7 @@ public class PortfolioAnalyticsService {
             case "30D" -> 30;
             default -> throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid range");
         };
-        // The existing account lock also serializes the associated trade statistics.
+        // One database snapshot covers the valuation, trade statistics and history.
         PortfolioResponse current = trading.portfolio(traderId);
         Instant now = Instant.now();
         Stats stats = jdbc.queryForObject("""
@@ -75,7 +76,7 @@ public class PortfolioAnalyticsService {
                 snapshots.history(traderId, now.minus(days, ChronoUnit.DAYS), now));
     }
 
-    @Transactional
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public ExportFile exportReport(UUID traderId, String report, String range) {
         if ("portfolio".equals(report)) {
             Analytics result = analytics(traderId, range);

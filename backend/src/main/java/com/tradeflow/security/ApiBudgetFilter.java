@@ -45,7 +45,8 @@ public final class ApiBudgetFilter extends OncePerRequestFilter {
             } else if (path.equals("/api/v1/auth/register")) {
                 allowed = peerBudget.allow("register:" + peer, 30);
             } else if (path.startsWith("/api/v1/trades/")
-                    || path.equals("/api/v1/conditional-orders")) {
+                    || path.equals("/api/v1/conditional-orders")
+                    || (path.startsWith("/api/v1/orders") && !path.startsWith("/api/v1/orders/estimate/"))) {
                 allowed = primaryBudget.allow("trade:" + identity, 60);
             }
         }

@@ -11,6 +11,8 @@ import java.util.UUID;
 @Entity
 @Table(name = "paper_accounts")
 public class PaperAccount {
+    public static final BigDecimal STARTING_CASH = new BigDecimal("100000.00");
+
     @Id
     @Column(name = "trader_id")
     private UUID traderId;
@@ -24,7 +26,7 @@ public class PaperAccount {
 
     public PaperAccount(UUID traderId) {
         this.traderId = traderId;
-        this.cashBalance = new BigDecimal("100000.00");
+        this.cashBalance = STARTING_CASH;
     }
 
     public BigDecimal getCashBalance() { return cashBalance; }

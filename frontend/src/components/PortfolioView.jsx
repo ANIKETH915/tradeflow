@@ -1,510 +1,199 @@
-import { useState } from 'react';
-import {
-    ArrowDownRight,
-    ArrowUpRight,
-    Banknote,
-    Briefcase,
-    PieChart,
-    TrendingUp,
-    Wallet,
-} from 'lucide-react';
-import ScrollableTable from './ScrollableTable.jsx';
-import { inr, signedMoney, tone } from '../utils/format.js';
+import { Fragment, useState } from 'react';
+import { ArrowRight, BellPlus, ChevronDown, Eye, EyeOff, Minus, Plus, ShieldHalf } from 'lucide-react';
 
-const HOLDING_PALETTE = [
-    '#5b9cf6',
-    '#e0b467',
-    '#b58af0',
-    '#eb7f74',
-    '#3cc4b6',
-    '#94b86b',
-];
+import { Modal } from './Explain.jsx';
+import StockMark from './landing/StockMark.jsx';
+import { plural } from './OrderImpact.jsx';
+import { PageHead, PageTabs, useNote } from './PageParts.jsx';
+import { AlertDialog } from './StockHeader.jsx';
+import { Price, Spark } from './overview/Markets.jsx';
+import { useRecentPrices, useTextWidth } from '../hooks/useOverview.js';
+import { useWaitingOrders, useWatchActions } from '../hooks/useTradingDesk.js';
+import { describePrices, orderTypes } from '../services/conditionalOrdersApi.js';
+import { hidden, inr, pct, signedMoney, tone } from '../utils/format.js';
+import { allocationOf, share, shareText, startingCapital } from '../utils/overview.js';
 
-function AllocationDonut({ portfolio }) {
-    const [hovered, setHovered] = useState(null);
-    const cash = Math.max(0, Number(portfolio.cashBalance) || 0);
-    const holdings = portfolio.holdings ?? [];
-
-    const segments = [
-        {
-            key: 'CASH',
-            label: 'Available cash',
-            value: cash,
-            color: 'var(--accent)',
-        },
-        ...holdings.map((holding, idx) => ({
-            key: holding.symbol,
-            label: holding.symbol,
-            sublabel: holding.companyName,
-            value: Math.max(0, Number(holding.marketValue) || 0),
-            color: HOLDING_PALETTE[idx % HOLDING_PALETTE.length],
-        })),
-    ];
-
-    const total = segments.reduce((sum, item) => sum + item.value, 0);
-    const visibleSegments = segments.filter((seg) => seg.value > 0);
-    const cashPct = total > 0 ? ((cash / total) * 100).toFixed(1) : '100.0';
-    const investedPct = total > 0 ? Math.max(0, 100 - (cash / total) * 100).toFixed(1) : '0.0';
-
-    const radius = 72;
-    const circumference = 2 * Math.PI * radius;
-    let cumulative = 0;
-
-    const arcs = visibleSegments.map((seg) => {
-        const fraction = total > 0 ? seg.value / total : 0;
-        const length = fraction * circumference;
-        const gap = visibleSegments.length > 1 ? Math.min(3, length * 0.25) : 0;
-        const dashLength = Math.max(0, length - gap);
-        const offset = -cumulative;
-        cumulative += length;
-        return {
-            ...seg,
-            percent: (fraction * 100).toFixed(1),
-            dashArray: `${dashLength} ${circumference}`,
-            dashOffset: offset,
-        };
-    });
-
-    const activeSegment = hovered
-        ? arcs.find((seg) => seg.key === hovered)
-        : null;
-
-    const summaryAria = visibleSegments.length
-        ? visibleSegments
-              .map(
-                  (seg) =>
-                      `${seg.label} ${total > 0 ? ((seg.value / total) * 100).toFixed(1) : '0.0'} percent`
-              )
-              .join(', ')
-        : 'Available cash 100 percent';
-
+/** Where the account's money is. Shares held for orders stay inside their holding, so nothing is counted twice. */
+function Allocation({ portfolio, hide }) {
+    const [active, setActive] = useState(null);
+    const [pinned, setPinned] = useState(null);
+    const { slices } = allocationOf(portfolio);
+    const lit = active ?? pinned;
+    const point = key => ({ onPointerEnter: event => event.pointerType === 'mouse' && setActive(key), onPointerLeave: () => setActive(null) });
     return (
-        <section className="panel flex min-w-0 flex-col overflow-hidden rounded-xl border border-rule bg-panel">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-rule px-5 py-3.5">
-                <div className="flex items-center gap-2">
-                    <PieChart size={15} className="text-action" aria-hidden="true" />
-                    <h2 className="text-sm font-semibold tracking-tight text-ink">
-                        Account allocation
-                    </h2>
-                </div>
-                <span className="rounded border border-rule bg-raised px-2 py-0.5 font-mono text-[11px] font-medium tabular-nums text-secondary">
-                    {holdings.length ? `${investedPct}% invested` : `${cashPct}% cash`}
-                </span>
+        <div className="pf-allocation">
+            <h3 id="pf-allocation">Where your money is</h3>
+            <div className="pf-bar" aria-hidden="true">
+                {slices.filter(slice => slice.value > 0).map(slice => (
+                    <i key={slice.key} data-slice={slice.key} data-dim={lit !== null && lit !== slice.key || undefined} style={{ flexGrow: slice.percent }} title={`${slice.label} ${shareText(slice.percent)}`}
+                        {...point(slice.key)} onClick={() => setPinned(pinned === slice.key ? null : slice.key)} />
+                ))}
             </div>
-
-            <div className="flex flex-1 flex-col justify-between px-5 py-5">
-                <div className="relative mx-auto flex h-48 w-48 items-center justify-center">
-                    <svg
-                        viewBox="0 0 180 180"
-                        className="h-full w-full -rotate-90"
-                        role="img"
-                        aria-label={`Account allocation donut chart: ${summaryAria}`}
-                    >
-                        <circle
-                            cx="90"
-                            cy="90"
-                            r={radius}
-                            fill="none"
-                            stroke="var(--surface-2)"
-                            strokeWidth="17"
-                        />
-                        <circle
-                            cx="90"
-                            cy="90"
-                            r={57}
-                            fill="none"
-                            stroke="var(--line)"
-                            strokeWidth="1"
-                            opacity="0.45"
-                        />
-                        {arcs.map((arc) => {
-                            const isHighlighted = !hovered || hovered === arc.key;
-                            return (
-                                <circle
-                                    key={arc.key}
-                                    cx="90"
-                                    cy="90"
-                                    r={radius}
-                                    fill="none"
-                                    stroke={arc.color}
-                                    strokeWidth={hovered === arc.key ? '19' : '17'}
-                                    strokeDasharray={arc.dashArray}
-                                    strokeDashoffset={arc.dashOffset}
-                                    opacity={isHighlighted ? 1 : 0.32}
-                                    className="cursor-pointer transition-opacity"
-                                    onMouseEnter={() => setHovered(arc.key)}
-                                    onMouseLeave={() => setHovered(null)}
-                                >
-                                    <title>
-                                        {arc.label}: {inr(arc.value)} ({arc.percent}%)
-                                    </title>
-                                </circle>
-                            );
-                        })}
-                    </svg>
-
-                    <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center px-6 text-center">
-                        <span className="max-w-full truncate text-[10px] font-medium uppercase tracking-wider text-secondary">
-                            {activeSegment ? activeSegment.label : 'Account value'}
-                        </span>
-                        <strong className="mt-0.5 text-sm font-semibold tracking-tight tabular-nums text-ink">
-                            {activeSegment ? inr(activeSegment.value) : inr(portfolio.netWorth)}
-                        </strong>
-                        {activeSegment && (
-                            <span className="mt-0.5 font-mono text-[11px] font-semibold tabular-nums text-action">
-                                {activeSegment.percent}%
-                            </span>
-                        )}
-                    </div>
-                </div>
-
-                <div className="mt-5 grid gap-1.5">
-                    {segments.map((seg) => {
-                        const pctVal = total > 0 ? ((seg.value / total) * 100).toFixed(1) : '0.0';
-                        const isActive = hovered === seg.key;
-                        return (
-                            <button
-                                key={seg.key}
-                                type="button"
-                                onMouseEnter={() => setHovered(seg.key)}
-                                onMouseLeave={() => setHovered(null)}
-                                onFocus={() => setHovered(seg.key)}
-                                onBlur={() => setHovered(null)}
-                                className={`flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition-colors ${
-                                    isActive ? 'bg-raised' : 'hover:bg-raised/50'
-                                }`}
-                            >
-                                <span className="flex min-w-0 items-center gap-2">
-                                    <span
-                                        className="h-2.5 w-2.5 shrink-0 rounded-full"
-                                        style={{ backgroundColor: seg.color }}
-                                        aria-hidden="true"
-                                    />
-                                    <span className="truncate font-medium text-ink">
-                                        {seg.label}
-                                    </span>
-                                </span>
-                                <span className="flex shrink-0 items-center gap-3 tabular-nums">
-                                    <span className="text-secondary">{inr(seg.value)}</span>
-                                    <strong className="w-11 text-right font-semibold text-ink">
-                                        {pctVal}%
-                                    </strong>
-                                </span>
-                            </button>
-                        );
-                    })}
-                </div>
-            </div>
-
-            <div className="mt-auto grid gap-2 border-t border-rule bg-canvas/45 px-5 py-3.5 text-xs tabular-nums">
-                <div className="flex items-center justify-between gap-2">
-                    <span className="text-secondary">Remaining cost basis</span>
-                    <strong className="font-medium text-ink">
-                        {inr(portfolio.investedAmount)}
-                    </strong>
-                </div>
-                <div className="flex items-center justify-between gap-2">
-                    <span className="text-secondary">Unrealized P&amp;L</span>
-                    <strong className={`font-medium ${tone(portfolio.unrealizedPnl)}`}>
-                        {signedMoney(portfolio.unrealizedPnl)}
-                    </strong>
-                </div>
-                <div className="flex items-center justify-between gap-2 border-t border-rule/80 pt-2">
-                    <span className="font-medium text-ink">Total P&amp;L</span>
-                    <strong className={`font-semibold ${tone(portfolio.totalPnl)}`}>
-                        {signedMoney(portfolio.totalPnl)}
-                    </strong>
-                </div>
-            </div>
-        </section>
-    );
-}
-
-function EmptyPortfolioState({ onNavigateMarket }) {
-    return (
-        <div className="flex flex-1 flex-col items-center justify-center px-6 py-11 text-center sm:py-14">
-            <svg
-                viewBox="0 0 160 72"
-                className="mb-4 h-16 w-36"
-                aria-hidden="true"
-            >
-                <rect
-                    x="12"
-                    y="12"
-                    width="136"
-                    height="48"
-                    rx="10"
-                    fill="none"
-                    stroke="var(--line)"
-                    strokeWidth="1.4"
-                    strokeDasharray="4 4"
-                />
-                <circle cx="40" cy="36" r="12" fill="none" stroke="var(--accent)" strokeWidth="2" strokeDasharray="52 24" />
-                <rect x="64" y="27" width="46" height="6" rx="3" fill="var(--accent)" fillOpacity="0.85" />
-                <rect x="64" y="39" width="66" height="5" rx="2.5" fill="var(--line)" />
-            </svg>
-            <h3 className="text-base font-semibold tracking-tight text-ink">
-                No simulated stocks owned yet
-            </h3>
-            <p className="mt-1.5 max-w-md text-xs leading-relaxed text-secondary sm:text-sm">
-                Your virtual balance is ready. Buy a simulated stock in Market &amp; trade to track
-                quantities, average purchase price, market value, and unrealized P&amp;L here.
-            </p>
-            <button
-                type="button"
-                onClick={onNavigateMarket}
-                className="mt-5 inline-flex min-h-10 items-center justify-center gap-2 rounded-lg bg-action px-4 py-2 text-xs font-semibold text-action-ink transition-opacity hover:opacity-90 sm:text-sm"
-            >
-                Explore Market &amp; trade
-                <ArrowUpRight size={16} aria-hidden="true" />
-            </button>
+            <ul aria-labelledby="pf-allocation">
+                {slices.map(slice => (
+                    <li key={slice.key} data-active={lit === slice.key || undefined} {...point(slice.key)}>
+                        <button type="button" aria-pressed={pinned === slice.key} onClick={() => setPinned(pinned === slice.key ? null : slice.key)}>
+                            <i data-slice={slice.key} aria-hidden="true" />{slice.symbol && <StockMark symbol={slice.symbol} />}
+                            <span>{slice.label}<small>{hide ? hidden : inr(slice.value)}</small></span><b>{shareText(slice.percent)}</b>
+                        </button>
+                    </li>
+                ))}
+            </ul>
         </div>
     );
 }
 
-export default function PortfolioView({ portfolio, onSelect, onNavigate }) {
-    const holdings = portfolio.holdings ?? [];
-    const totalPnlNum = Number(portfolio.totalPnl) || 0;
-    const netWorthNum = Number(portfolio.netWorth) || 0;
-    const cashNum = Number(portfolio.cashBalance) || 0;
-    const cashShare = netWorthNum > 0 ? ((cashNum / netWorthNum) * 100).toFixed(1) : '100.0';
+/** One holding in full: how its value got here, what is waiting on it, and where to go next. */
+function PositionDetail({ holding, waiting, hide, onTrade, onPlan, onAlert }) {
+    const money = value => (hide ? hidden : inr(value));
+    const most = Math.max(holding.costBasis, holding.marketValue) || 1;
+    const perShare = Math.round((holding.currentPrice - holding.averagePrice) * 100) / 100;
+    const orders = waiting.items?.filter(order => order.symbol === holding.symbol);
+    return (
+        <div className="pf-detail">
+            <section aria-label="Invested and current value">
+                <dl className="pf-compare">
+                    <div><dt>Invested</dt><dd>{money(holding.costBasis)}</dd><i aria-hidden="true" style={{ width: `${holding.costBasis / most * 100}%` }} /></div>
+                    <div data-tone={holding.unrealizedPnl < 0 ? 'loss' : 'gain'}><dt>Worth now</dt><dd>{money(holding.marketValue)}</dd><i aria-hidden="true" style={{ width: `${holding.marketValue / most * 100}%` }} /></div>
+                </dl>
+                <p className="mk-hint">
+                    {perShare === 0 ? 'The price is the same as your average cost.' : <>The price is <b className={tone(perShare)}>{hide ? pct(holding.costBasis > 0 ? holding.unrealizedPnl / holding.costBasis * 100 : null) : inr(Math.abs(perShare))}</b> {hide ? 'from' : perShare > 0 ? 'above' : 'below'} your average cost.</>}
+                </p>
+            </section>
+            <section aria-label="Shares and orders">
+                <dl className="pg-figures">
+                    <div><dt>Available to sell</dt><dd>{hide ? '••' : holding.availableQuantity.toLocaleString('en-IN')}</dd></div>
+                    <div><dt>Held for orders</dt><dd>{hide ? '••' : holding.reservedQuantity.toLocaleString('en-IN')}</dd></div>
+                </dl>
+                {!orders ? <p className="mk-hint">{waiting.error || 'Loading pending orders…'}</p> : !orders.length ? <p className="mk-hint">No orders are waiting on this stock.</p> : (
+                    <ul className="pf-orders">{orders.map(order => <li key={order.id}><span>{orderTypes[order.type]}</span><b>{hide ? hidden : `${plural(order.quantity, 'share')}, ${describePrices(order)[0]}`}</b></li>)}</ul>
+                )}
+            </section>
+            <div className="pf-actions">
+                <button type="button" className="ov-button ov-primary" onClick={() => onTrade(holding.symbol, 'buy')}><Plus aria-hidden="true" />Buy more</button>
+                <button type="button" className="ov-button" disabled={!holding.availableQuantity} title={holding.availableQuantity ? undefined : 'All of these shares are held for orders'} onClick={() => onTrade(holding.symbol, 'sell')}><Minus aria-hidden="true" />Sell shares</button>
+                <button type="button" className="ov-button" disabled={!holding.availableQuantity} onClick={() => onPlan({ symbol: holding.symbol, type: 'EXIT_PLAN', quantity: holding.availableQuantity })}><ShieldHalf aria-hidden="true" />Set exit plan</button>
+                <button type="button" className="ov-button" onClick={() => onAlert(holding.symbol)}><BellPlus aria-hidden="true" />Price alert</button>
+            </div>
+        </div>
+    );
+}
+
+function Holdings({ portfolio, stocks, hide, recent, waiting, ...actions }) {
+    const [ref, width] = useTextWidth(960);
+    const [open, setOpen] = useState(null);
+    const holdings = [...portfolio.holdings].sort((a, b) => b.marketValue - a.marketValue);
+    const money = value => (hide ? hidden : inr(value));
+    const toggle = symbol => setOpen(open === symbol ? null : symbol);
+    const result = holding => pct(holding.costBasis > 0 ? holding.unrealizedPnl / holding.costBasis * 100 : null);
+    const weight = holding => shareText(share(holding.marketValue, portfolio.netWorth));
+    const count = holding => (hide ? '••' : holding.quantity.toLocaleString('en-IN'));
+    const detail = holding => <PositionDetail {...{ holding, waiting, hide }} {...actions} />;
+    const roomy = width >= 940;
+    const columns = roomy ? 9 : 7;
 
     return (
-        <div className="flex min-w-0 flex-col gap-5">
-            {/* Compact Header */}
-            <div className="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                    <h1 className="text-xl font-semibold tracking-tight text-ink sm:text-2xl">
-                        Portfolio
-                    </h1>
-                    <p className="mt-0.5 text-xs text-secondary sm:text-sm">
-                        Paper account balance, capital allocation, and open simulated positions.
-                    </p>
+        <section className="mk-card pg-card mk-activity pf-holdings" ref={ref} aria-labelledby="pf-holdings">
+            <header className="mk-panel-title"><h2 id="pf-holdings">Holdings <span>{holdings.length}</span></h2><span className="mk-hint">Select a holding for details and actions</span></header>
+            {width >= 720 ? (
+                <table className="mk-table">
+                    <thead><tr><th scope="col">Company</th><th scope="col">Shares</th><th scope="col">Average cost</th><th scope="col">Current price</th><th scope="col">Market value</th><th scope="col">Unrealized P&amp;L</th>
+                        {roomy && <><th scope="col">Weight</th><th scope="col">24 hours</th></>}<th scope="col"><span className="sr-only">Details</span></th></tr></thead>
+                    <tbody>
+                        {holdings.map(holding => (
+                            <Fragment key={holding.symbol}>
+                                <tr data-open={open === holding.symbol || undefined} onClick={() => toggle(holding.symbol)}>
+                                    <th scope="row"><span className="mk-company"><StockMark symbol={holding.symbol} /><span className="ov-company"><b>{holding.companyName}</b><small>{holding.symbol}</small></span></span></th>
+                                    <td>{count(holding)}{holding.reservedQuantity > 0 && <small>{hide ? 'Some held' : `${holding.availableQuantity.toLocaleString('en-IN')} available`}</small>}</td>
+                                    <td>{money(holding.averagePrice)}</td>
+                                    <td><Price value={holding.currentPrice} /></td>
+                                    <td>{money(holding.marketValue)}</td>
+                                    <td><span className={tone(holding.unrealizedPnl)}>{hide ? '' : signedMoney(holding.unrealizedPnl)}<small>{result(holding)}</small></span></td>
+                                    {roomy && <><td>{weight(holding)}</td><td><Spark prices={recent[holding.symbol] ?? []} /></td></>}
+                                    <td><button type="button" className="mk-close-button" aria-expanded={open === holding.symbol} aria-label={`${holding.companyName} details`} onClick={event => { event.stopPropagation(); toggle(holding.symbol); }}><ChevronDown aria-hidden="true" /></button></td>
+                                </tr>
+                                {open === holding.symbol && <tr className="pf-open"><td colSpan={columns}>{detail(holding)}</td></tr>}
+                            </Fragment>
+                        ))}
+                    </tbody>
+                </table>
+            ) : (
+                <ul className="pg-rows">
+                    {holdings.map(holding => (
+                        <li key={holding.symbol} data-open={open === holding.symbol || undefined}>
+                            <button type="button" aria-expanded={open === holding.symbol} onClick={() => toggle(holding.symbol)}>
+                                <span className="mk-company"><StockMark symbol={holding.symbol} /><span className="ov-company"><b>{holding.companyName}</b><small>{hide ? holding.symbol : plural(holding.quantity, 'share')}</small></span></span>
+                                <span className="pg-worth"><b>{money(holding.marketValue)}</b><small className={tone(holding.unrealizedPnl)}>{hide ? result(holding) : `${signedMoney(holding.unrealizedPnl)} (${result(holding)})`}</small></span>
+                                <ChevronDown aria-hidden="true" />
+                            </button>
+                            {open === holding.symbol && (
+                                <div>
+                                    <dl className="pg-figures">
+                                        <div><dt>Average cost</dt><dd>{money(holding.averagePrice)}</dd></div>
+                                        <div><dt>Current price</dt><dd>{inr(holding.currentPrice)}</dd></div>
+                                        <div><dt>Share of account</dt><dd>{weight(holding)}</dd></div>
+                                        <div><dt>Past 24 hours</dt><dd>{recent[holding.symbol]?.length ? <Spark prices={recent[holding.symbol]} /> : 'No history yet'}</dd></div>
+                                    </dl>
+                                    {detail(holding)}
+                                </div>
+                            )}
+                        </li>
+                    ))}
+                </ul>
+            )}
+        </section>
+    );
+}
+
+export default function PortfolioView({ token, portfolio, stocks, watchlist, updatedAt, backendReady, hideBalances: hide, onToggleBalances, onTrade, onPlan, onNavigate, onLogout, tools }) {
+    const [toast, notify] = useNote();
+    const [alerting, setAlerting] = useState(null);
+    const watch = useWatchActions({ token, watchlist, backendReady, onLogout, notify });
+    const waiting = useWaitingOrders({ token, updatedAt, backendReady, onLogout });
+    const recent = useRecentPrices(stocks, backendReady);
+    const capital = startingCapital(portfolio);
+    const money = value => (hide ? hidden : inr(value));
+    const gain = value => <dd className={hide ? '' : tone(value)}>{hide ? hidden : signedMoney(value)}</dd>;
+    const Icon = hide ? EyeOff : Eye;
+    const alertStock = stocks.find(stock => stock.symbol === alerting);
+
+    return (
+        <div className="mk pg">
+            <PageHead title="Your Portfolio" text="What you own, what it cost and what it is worth now." tools={tools}>
+                <PageTabs page="portfolio" onNavigate={onNavigate} />
+                <button type="button" className="ov-button ov-primary" onClick={() => onNavigate('market')}>Trade stocks <ArrowRight aria-hidden="true" /></button>
+            </PageHead>
+            <section className="mk-card pg-card pf-value" aria-label="Account value">
+                <div className="pf-total">
+                    <h2>Total portfolio value
+                        <button type="button" className="mk-close-button" aria-pressed={hide} aria-label={hide ? 'Show balances' : 'Hide balances'} title={hide ? 'Show balances' : 'Hide balances'} onClick={onToggleBalances}><Icon aria-hidden="true" /></button>
+                    </h2>
+                    <strong>{money(portfolio.netWorth)}</strong>
+                    <p><b className={tone(portfolio.totalPnl)}>{hide ? '' : `${signedMoney(portfolio.totalPnl)} `}({pct(share(portfolio.totalPnl, capital))})</b> since you started</p>
+                    <p>Started with {money(capital)} virtual cash</p>
                 </div>
-                <button
-                    type="button"
-                    onClick={() => onNavigate('market')}
-                    className="inline-flex min-h-9 items-center justify-center gap-1.5 rounded-lg bg-action px-3.5 py-2 text-xs font-semibold text-action-ink transition-opacity hover:opacity-90 sm:text-sm"
-                >
-                    <span>Trade stocks</span>
-                    <ArrowUpRight size={15} aria-hidden="true" />
-                </button>
-            </div>
-
-            {/* Hero Net Worth + Supporting Metrics */}
-            <section
-                aria-label="Portfolio summary"
-                className="grid min-w-0 grid-cols-1 overflow-hidden rounded-xl border border-rule bg-panel lg:grid-cols-12"
-            >
-                <div className="flex flex-col justify-between border-b border-rule bg-raised/55 p-5 sm:p-6 lg:col-span-5 lg:border-b-0 lg:border-r">
-                    <div className="flex items-center justify-between gap-2">
-                        <span className="inline-flex items-center gap-2 text-xs font-medium uppercase tracking-wider text-secondary">
-                            <Wallet size={14} className="text-action" aria-hidden="true" />
-                            Net worth · INR
-                        </span>
-                        <span className="rounded border border-rule bg-canvas/80 px-2 py-0.5 font-mono text-[10px] uppercase tracking-wider text-secondary">
-                            Paper account
-                        </span>
-                    </div>
-
-                    <div className="mt-4">
-                        <strong className="block text-3xl font-semibold tracking-tight tabular-nums text-ink sm:text-4xl">
-                            {inr(portfolio.netWorth)}
-                        </strong>
-                        <span
-                            className={`mt-2 inline-flex items-center gap-1 text-xs font-medium tabular-nums ${tone(
-                                portfolio.totalPnl
-                            )}`}
-                        >
-                            {totalPnlNum > 0 && <ArrowUpRight size={14} aria-hidden="true" />}
-                            {totalPnlNum < 0 && <ArrowDownRight size={14} aria-hidden="true" />}
-                            {signedMoney(portfolio.totalPnl)} total P&amp;L
-                        </span>
-                    </div>
-                </div>
-
-                <div className="grid grid-cols-1 divide-y divide-rule sm:grid-cols-3 sm:divide-x sm:divide-y-0 lg:col-span-7">
-                    <div className="flex min-w-0 flex-col justify-between p-5">
-                        <div className="flex items-center justify-between gap-2 text-xs text-secondary">
-                            <span>Available cash</span>
-                            <Banknote size={15} className="shrink-0 text-action" aria-hidden="true" />
-                        </div>
-                        <div className="mt-3">
-                            <strong className="block truncate text-xl font-semibold tracking-tight tabular-nums text-ink">
-                                {inr(portfolio.cashBalance)}
-                            </strong>
-                            <small className="mt-1 block text-xs text-secondary">
-                                {cashShare}% of account · Buying power
-                            </small>
-                        </div>
-                    </div>
-
-                    <div className="flex min-w-0 flex-col justify-between p-5">
-                        <div className="flex items-center justify-between gap-2 text-xs text-secondary">
-                            <span>Holdings value</span>
-                            <Briefcase size={15} className="shrink-0 text-action" aria-hidden="true" />
-                        </div>
-                        <div className="mt-3">
-                            <strong className="block truncate text-xl font-semibold tracking-tight tabular-nums text-ink">
-                                {inr(portfolio.holdingsValue)}
-                            </strong>
-                            <small className="mt-1 block text-xs text-secondary">
-                                {holdings.length}{' '}
-                                {holdings.length === 1 ? 'open position' : 'open positions'}
-                            </small>
-                        </div>
-                    </div>
-
-                    <div className="flex min-w-0 flex-col justify-between p-5">
-                        <div className="flex items-center justify-between gap-2 text-xs text-secondary">
-                            <span>Realized P&amp;L</span>
-                            <TrendingUp size={15} className="shrink-0 text-action" aria-hidden="true" />
-                        </div>
-                        <div className="mt-3">
-                            <strong
-                                className={`block truncate text-xl font-semibold tracking-tight tabular-nums ${tone(
-                                    portfolio.realizedPnl
-                                )}`}
-                            >
-                                {signedMoney(portfolio.realizedPnl)}
-                            </strong>
-                            <small className="mt-1 block text-xs text-secondary">
-                                Closed trade results
-                            </small>
-                        </div>
-                    </div>
-                </div>
+                <Allocation portfolio={portfolio} hide={hide} />
             </section>
-
-            {/* Open Positions + Allocation Donut */}
-            <div className="grid w-full min-w-0 max-w-full grid-cols-1 items-stretch gap-5 min-[1080px]:grid-cols-[minmax(0,1.55fr)_minmax(340px,1fr)]">
-                <section className="panel w-full min-w-0 max-w-full flex flex-col overflow-hidden rounded-xl border border-rule bg-panel">
-                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-rule px-5 py-3.5">
-                        <div className="flex items-center gap-2">
-                            <h2 className="text-sm font-semibold tracking-tight text-ink">
-                                Open positions
-                            </h2>
-                            <span className="rounded border border-rule bg-raised px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-secondary">
-                                {holdings.length}
-                            </span>
-                        </div>
-                        <span className="font-mono text-[10px] uppercase tracking-wider text-secondary">
-                            Simulated INR
-                        </span>
-                    </div>
-
-                    {holdings.length ? (
-                        <div className="w-full min-w-0 max-w-full flex-1">
-                            <ScrollableTable label="Portfolio holdings">
-                                <table className="w-full border-collapse text-sm tabular-nums">
-                                    <thead>
-                                        <tr>
-                                            <th scope="col" className="pl-3.5 sm:pl-5">Instrument</th>
-                                            <th scope="col" className="right">Qty</th>
-                                            <th scope="col" className="right">Avg. buy price</th>
-                                            <th scope="col" className="right">Market value</th>
-                                            <th scope="col" className="right">Unrealized P&amp;L</th>
-                                            <th scope="col" className="relative pr-3.5 text-right sm:pr-5">
-                                                <span className="sr-only">Action</span>
-                                            </th>
-                                        </tr>
-                                    </thead>
-                                    <tbody>
-                                        {holdings.map((holding) => {
-                                            const pnl = Number(holding.unrealizedPnl) || 0;
-                                            return (
-                                                <tr
-                                                    key={holding.symbol}
-                                                    className="transition-colors hover:bg-raised/55"
-                                                >
-                                                    <td className="pl-3.5 sm:pl-5">
-                                                        <button
-                                                            type="button"
-                                                            onClick={() => onSelect(holding.symbol)}
-                                                            className="flex min-w-0 items-center gap-2.5 text-left"
-                                                        >
-                                                            <span
-                                                                className="grid h-8 w-8 shrink-0 place-items-center rounded-md bg-raised text-[11px] font-semibold text-action"
-                                                                aria-hidden="true"
-                                                            >
-                                                                {holding.symbol.slice(0, 2)}
-                                                            </span>
-                                                            <span className="min-w-0">
-                                                                <strong className="block text-sm font-semibold text-ink hover:text-action">
-                                                                    {holding.symbol}
-                                                                </strong>
-                                                                <small className="block truncate text-xs text-secondary">
-                                                                    {holding.companyName}
-                                                                </small>
-                                                            </span>
-                                                        </button>
-                                                    </td>
-                                                    <td className="right number font-medium text-ink">
-                                                        {Number(holding.quantity).toLocaleString('en-IN')}
-                                                    </td>
-                                                    <td className="right number text-secondary">
-                                                        {inr(holding.averagePrice)}
-                                                    </td>
-                                                    <td className="right number font-semibold text-ink">
-                                                        {inr(holding.marketValue)}
-                                                    </td>
-                                                    <td
-                                                        className={`right number font-semibold ${tone(
-                                                            holding.unrealizedPnl
-                                                        )}`}
-                                                    >
-                                                        <span className="inline-flex items-center justify-end gap-0.5">
-                                                            {pnl > 0 && (
-                                                                <ArrowUpRight size={13} aria-hidden="true" />
-                                                            )}
-                                                            {pnl < 0 && (
-                                                                <ArrowDownRight size={13} aria-hidden="true" />
-                                                            )}
-                                                            {signedMoney(holding.unrealizedPnl)}
-                                                        </span>
-                                                    </td>
-                                                    <td className="pr-3.5 text-right sm:pr-5">
-                                                        <button
-                                                            type="button"
-                                                            onClick={() => onSelect(holding.symbol)}
-                                                            aria-label={`Trade ${holding.symbol}`}
-                                                            className="inline-flex min-h-8 items-center gap-1 rounded-md border border-rule bg-canvas px-2.5 py-1 text-xs font-medium text-ink transition-colors hover:border-action/50 hover:bg-raised hover:text-action"
-                                                        >
-                                                            <span className="hidden sm:inline">Trade</span>
-                                                            <ArrowUpRight size={13} aria-hidden="true" />
-                                                        </button>
-                                                    </td>
-                                                </tr>
-                                            );
-                                        })}
-                                    </tbody>
-                                </table>
-                            </ScrollableTable>
-
-                            <div className="mt-auto flex flex-wrap items-center justify-between gap-3 border-t border-rule bg-canvas/45 px-5 py-3 text-xs tabular-nums">
-                                <span className="text-secondary">
-                                    Remaining cost basis:{' '}
-                                    <strong className="font-semibold text-ink">
-                                        {inr(portfolio.investedAmount)}
-                                    </strong>
-                                </span>
-                                <span className="text-secondary">
-                                    Unrealized P&amp;L:{' '}
-                                    <strong
-                                        className={`font-semibold ${tone(portfolio.unrealizedPnl)}`}
-                                    >
-                                        {signedMoney(portfolio.unrealizedPnl)}
-                                    </strong>
-                                </span>
-                            </div>
-                        </div>
-                    ) : (
-                        <EmptyPortfolioState onNavigateMarket={() => onNavigate('market')} />
-                    )}
+            <dl className="pg-strip" data-count="7">
+                <div><dt>Available cash</dt><dd>{money(portfolio.availableCash)}</dd></div>
+                <div title="Set aside for buy orders that are waiting"><dt>Reserved cash</dt><dd>{money(portfolio.reservedCash)}</dd></div>
+                <div title="What you paid for the shares you still own"><dt>Invested, at cost</dt><dd>{money(portfolio.investedAmount)}</dd></div>
+                <div title="What those shares are worth at the current price"><dt>Holdings, at market</dt><dd>{money(portfolio.holdingsValue)}</dd></div>
+                <div title="Locked in by shares you have sold"><dt>Realized P&amp;L</dt>{gain(portfolio.realizedPnl)}</div>
+                <div title="On shares you still own"><dt>Unrealized P&amp;L</dt>{gain(portfolio.unrealizedPnl)}</div>
+                <div><dt>Total P&amp;L</dt>{gain(portfolio.totalPnl)}</div>
+            </dl>
+            {portfolio.holdings.length ? <Holdings {...{ portfolio, stocks, hide, recent, waiting, onTrade, onPlan }} onAlert={setAlerting} /> : (
+                <section className="mk-card pg-card pg-first" aria-labelledby="pf-first">
+                    <h2 id="pf-first">You don’t own any shares right now</h2>
+                    <p>{portfolio.availableCash > 0 ? <>You have {money(portfolio.availableCash)} in virtual cash ready to use. </> : null}Shares you buy appear here with their cost, value and profit or loss.</p>
+                    <ol><li>Open a stock and look at its price chart.</li><li>Choose a small quantity, such as one share.</li><li>Review the cost, then confirm.</li></ol>
+                    <button type="button" className="ov-button ov-primary" onClick={() => onNavigate('market')}>Explore markets <ArrowRight aria-hidden="true" /></button>
                 </section>
-
-                <AllocationDonut portfolio={portfolio} />
-            </div>
+            )}
+            {alerting && (alertStock ? <AlertDialog stock={alertStock} watch={watch} onClose={() => setAlerting(null)} />
+                : <Modal title="Price unavailable" onClose={() => setAlerting(null)}><p className="mk-hint">This stock has no current price. Refresh and try again.</p></Modal>)}
+            {toast}
         </div>
     );
 }

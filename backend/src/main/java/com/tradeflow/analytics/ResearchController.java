@@ -21,6 +21,12 @@ import java.util.UUID;
 @RestController
 @RequestMapping("/api/v1/research")
 public class ResearchController {
+    /**
+     * Every price that seven days can hold at the shortest simulation interval, one minute, with a
+     * little room for timer drift. A test always uses all of them: leaving some out would move the signals.
+     */
+    static final int MAX_SAMPLES = 7 * 24 * 60 + 60;
+
     private final TradingService trading;
     private final PortfolioSnapshots snapshots;
     private final PriceHistoryService prices;
@@ -83,7 +89,7 @@ public class ResearchController {
         var history = prices.getHistory(symbol, range);
         var points = history.points().stream()
                 .map(p -> new TechnicalIndicators.PricePoint(p.recordedAt(), p.price())).toList();
-        if (points.size() > 3000) {
+        if (points.size() > MAX_SAMPLES) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Too many samples; choose 1D");
         }
         return ResponseEntity.ok().cacheControl(CacheControl.noStore())

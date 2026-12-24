@@ -6,7 +6,3 @@ export function validCapital(value) {
 export function minimumSamples(strategy) {
     return { BUY_HOLD: 2, SMA_CROSSOVER: 22, RSI: 16 }[strategy] ?? null;
 }
-
-export function equityHistory(equity) {
-    return equity.map(point => ({ capturedAt: point.time, netWorth: point.value }));
-}

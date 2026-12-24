@@ -24,6 +24,10 @@ public class StockQuote {
     @Column(name = "last_change_percent", nullable = false, precision = 9, scale = 4)
     private BigDecimal lastChangePercent;
 
+    /** Every simulated price is a multiple of this step. */
+    @Column(name = "tick_size", nullable = false, insertable = false, updatable = false, precision = 19, scale = 2)
+    private BigDecimal tickSize;
+
     @Column(name = "updated_at", nullable = false)
     private Instant updatedAt;
 
@@ -34,5 +38,6 @@ public class StockQuote {
     public String getCompanyName() { return companyName; }
     public BigDecimal getPrice() { return price; }
     public BigDecimal getLastChangePercent() { return lastChangePercent; }
+    public BigDecimal getTickSize() { return tickSize; }
     public Instant getUpdatedAt() { return updatedAt; }
 }

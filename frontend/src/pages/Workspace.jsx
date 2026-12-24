@@ -1,58 +1,56 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
-import {
-    Activity,
-    LayoutDashboard,
-    ChartCandlestick,
-    Wallet,
-    ListOrdered,
-    LogOut,
-    RefreshCw,
-    Sun,
-    Moon,
-    CircleUserRound,
-    Menu,
-    X,
-    ArrowUpRight,
-    Bell,
-    ClipboardList,
-    ChartNoAxesCombined,
-    FlaskConical,
-} from 'lucide-react';
-import Brand from '../components/Brand.jsx';
+import { RefreshCw } from 'lucide-react';
+
+import { BottomNav, NavDrawer, TopNav } from '../components/AppNav.jsx';
 import BackendConnection from '../components/BackendConnection.jsx';
-import PersonalOverview from '../components/PersonalOverview.jsx';
-import MarketWatch from '../components/MarketWatch.jsx';
-import PriceHistory from '../components/PriceHistory.jsx';
+import ConditionalOrders from '../components/ConditionalOrders.jsx';
+import DeskGuide from '../components/DeskGuide.jsx';
+import { Empty, Notice, PanelBoundary } from '../components/Feedback.jsx';
+import MarketTrade, { MarketSkeleton, MarketTools, NAV_TOOLS, Toast } from '../components/MarketTrade.jsx';
+import { connectionState, pages } from '../components/navigation.js';
+import { PageSkeleton, useNote } from '../components/PageParts.jsx';
+import PersonalOverview, { OverviewSkeleton } from '../components/PersonalOverview.jsx';
 import PortfolioView from '../components/PortfolioView.jsx';
-import OrderTicket from '../components/OrderTicket.jsx';
-import PositionPanel from '../components/PositionPanel.jsx';
+import SessionLock from '../components/SessionLock.jsx';
 import TradeHistory from '../components/TradeHistory.jsx';
-import { Empty, Loading, Notice, PanelBoundary } from '../components/Feedback.jsx';
-import { api } from '../services/api.js';
+import Watchlist from '../components/Watchlist.jsx';
 import { useBackendReadiness } from '../context/BackendReadinessContext.jsx';
-import useNavigationDrawer from '../hooks/useNavigationDrawer.js';
 import useMarketOrder from '../hooks/useMarketOrder.js';
 import useMarketStream from '../hooks/useMarketStream.js';
+import useMedia from '../hooks/useMedia.js';
+import useNavigationDrawer from '../hooks/useNavigationDrawer.js';
+import { useTradingView, useWatchActions } from '../hooks/useTradingDesk.js';
 import useWatchlist from '../hooks/useWatchlist.js';
-import Watchlist from '../components/Watchlist.jsx';
-import ConditionalOrders from '../components/ConditionalOrders.jsx';
+import { api } from '../services/api.js';
 import { unreadAlertCount } from '../services/watchlistApi.js';
+import { inr } from '../utils/format.js';
+import '../styles/dashboard.css';
+import '../styles/market.css';
+import '../styles/pages.css';
+
 const PortfolioAnalytics = lazy(() => import('../components/PortfolioAnalytics.jsx'));
 const ResearchLab = lazy(() => import('../components/ResearchLab.jsx'));
 
-const pages = [
-    ['overview', 'Overview', LayoutDashboard],
-    ['market', 'Market & trade', ChartCandlestick],
-    ['watchlist', 'Watchlist & alerts', Bell],
-    ['portfolio', 'Portfolio', Wallet],
-    ['analytics', 'Performance', ChartNoAxesCombined],
-    ['research', 'Strategy lab', FlaskConical],
-    ['conditional', 'Conditional orders', ClipboardList],
-    ['orders', 'Order history', ListOrdered],
-];
-export default function Workspace({ session, onLogout, theme, toggleTheme }) {
-    const { ready: backendReady } = useBackendReadiness();
-    const [page, setPage] = useState('overview');
+const HIDE_KEY = 'tradeflow.hideBalances';
+
+/** Price alerts that went off while the workspace was open. The first list only says what was already there. */
+function useReachedAlert(alerts) {
+    const known = useRef(null);
+    const [reached, setReached] = useState(null);
+    useEffect(() => {
+        if (!alerts) return;
+        const unread = alerts.filter(alert => alert.triggeredAt && !alert.acknowledgedAt);
+        const fresh = known.current && unread.filter(alert => !known.current.has(alert.id));
+        known.current = new Set(unread.map(alert => alert.id));
+        if (fresh?.length) setReached(fresh);
+    }, [alerts]);
+    return [reached, setReached];
+}
+
+export default function Workspace({ session, expired, onUnlock, onLogout, theme, toggleTheme, page, onPage }) {
+    const { ready, status: readiness } = useBackendReadiness();
+    // Nothing is sent once the session has ended; the page keeps what it last loaded.
+    const backendReady = ready && !expired;
     const [stocks, setStocks] = useState([]);
     const [portfolio, setPortfolio] = useState(null);
     const [history, setHistory] = useState(null);
@@ -62,18 +60,33 @@ export default function Workspace({ session, onLogout, theme, toggleTheme }) {
     const [error, setError] = useState('');
     const [message, setMessage] = useState('');
     const token = session.accessToken;
-    const navigation = useNavigationDrawer(token);
-    const { open: sidebarOpen, setOpen: setSidebarOpen, toggle: toggleSidebar } = navigation;
+    const drawer = useNavigationDrawer();
+    const [updatedAt, setUpdatedAt] = useState(null);
+    const [hideBalances, setHideBalances] = useState(() => {
+        try {
+            return localStorage.getItem(HIDE_KEY) === 'true';
+        } catch {
+            return false;
+        }
+    });
+    const [wasConnected, setWasConnected] = useState(false);
+    const [tradingView, setTradingView] = useTradingView();
+    const roomyNav = useMedia(NAV_TOOLS);
+    const [startSide, setStartSide] = useState();
+    const [plan, setPlan] = useState(null);
+    const orderDesk = useRef(null);
     const reads = useRef(null);
     const fetchLock = useRef(false);
-    const queuedRefresh = useRef(null);
-    const historyPageRef = useRef(0);
+    const queuedRefresh = useRef(false);
     const lastRefreshAtRef = useRef(0);
     const wasReadyRef = useRef(false);
     const hasPortfolioRef = useRef(false);
     const alive = useRef(true);
     const watchlist = useWatchlist(token, stocks, onLogout, backendReady);
-    const unreadAlerts = unreadAlertCount(watchlist.snapshot?.alerts ?? []);
+    const alerts = watchlist.snapshot?.alerts;
+    const [note, notify] = useNote();
+    const watch = useWatchActions({ token, watchlist, backendReady, onLogout, notify });
+    const [reached, setReached] = useReachedAlert(alerts);
     useEffect(() => {
         alive.current = true;
         return () => {
@@ -82,12 +95,10 @@ export default function Workspace({ session, onLogout, theme, toggleTheme }) {
         };
     }, []);
 
-    const refresh = useCallback(async (historyPage = historyPageRef.current, automatic = false) => {
+    const refresh = useCallback(async (automatic = false) => {
         if (!alive.current || !backendReady) return false;
         if (fetchLock.current) {
-            if (!automatic) {
-                queuedRefresh.current = { historyPage };
-            }
+            if (!automatic) queuedRefresh.current = true;
             return false;
         }
         const controller = new AbortController();
@@ -99,24 +110,17 @@ export default function Workspace({ session, onLogout, theme, toggleTheme }) {
             const [quotes, account, orders] = await Promise.all([
                 api.market(controller.signal),
                 api.portfolio(token, controller.signal),
-                api.history(token, historyPage, controller.signal),
+                api.history(token, 0, controller.signal),
             ]);
             if (!alive.current) return false;
-            let resolvedOrders = orders;
-            let resolvedPage = historyPage;
-            if (orders.totalPages > 0 && historyPage >= orders.totalPages) {
-                resolvedPage = orders.totalPages - 1;
-                resolvedOrders = await api.history(token, resolvedPage, controller.signal);
-                if (!alive.current) return false;
-            }
             hasPortfolioRef.current = true;
             lastRefreshAtRef.current = Date.now();
+            setUpdatedAt(lastRefreshAtRef.current);
             setStocks(quotes);
             setPortfolio(account);
-            setHistory(resolvedOrders);
+            setHistory(orders);
             setStale(false);
             if (automatic) setError('');
-            historyPageRef.current = resolvedPage;
             setSymbol(old => quotes.some(stock => stock.symbol === old)
                 ? old : (quotes[0]?.symbol ?? ''));
             return true;
@@ -132,10 +136,9 @@ export default function Workspace({ session, onLogout, theme, toggleTheme }) {
             fetchLock.current = false;
             if (alive.current) {
                 setLoading(false);
-                const pendingReq = queuedRefresh.current;
-                if (pendingReq) {
-                    queuedRefresh.current = null;
-                    refresh(pendingReq.historyPage, false);
+                if (queuedRefresh.current) {
+                    queuedRefresh.current = false;
+                    refresh();
                 }
             }
         }
@@ -144,7 +147,7 @@ export default function Workspace({ session, onLogout, theme, toggleTheme }) {
     useEffect(() => {
         if (!backendReady) {
             wasReadyRef.current = false;
-            queuedRefresh.current = null;
+            queuedRefresh.current = false;
             reads.current?.abort();
             setLoading(false);
             if (hasPortfolioRef.current) {
@@ -154,281 +157,119 @@ export default function Workspace({ session, onLogout, theme, toggleTheme }) {
         }
         if (!wasReadyRef.current) {
             wasReadyRef.current = true;
-            refresh(historyPageRef.current, hasPortfolioRef.current);
+            refresh(hasPortfolioRef.current);
         }
     }, [backendReady, refresh]);
 
     const order = useMarketOrder({
         session, refresh, readLock: fetchLock, stale, backendReady, onLogout, setError, setMessage,
     });
-    const { busy, pending, execute } = order;
+    const { busy, pending, dismissRepriced } = order;
     const streamStatus = useMarketStream(() => {
         if (!busy && Date.now() - lastRefreshAtRef.current > 2000) {
-            refresh(historyPageRef.current, true);
+            refresh(true);
         }
     }, { enabled: backendReady });
 
+    useEffect(() => {
+        window.scrollTo({ top: 0, behavior: 'instant' });
+        // A confirmation belongs to the page it was made on.
+        setMessage('');
+    }, [page]);
+
+    useEffect(() => {
+        if (streamStatus === 'connected') setWasConnected(true);
+    }, [streamStatus]);
+
     function navigate(next) {
-        setPage(next);
-        if (navigation.narrow) setSidebarOpen(false);
+        onPage(next);
+        setStartSide(undefined);
+        drawer.close();
+    }
+    function toggleBalances() {
+        setHideBalances(!hideBalances);
+        try {
+            localStorage.setItem(HIDE_KEY, String(!hideBalances));
+        } catch {
+            // The choice still applies until this page is closed.
+        }
     }
     function select(next) {
+        if (next !== symbol) dismissRepriced();
         setSymbol(next);
         navigate('market');
     }
-    const selected = stocks.find(s => s.symbol === symbol);
+    function trade(next, side) {
+        select(next);
+        setStartSide(side);
+    }
+    function planOrder(next) {
+        setPlan(next);
+        navigate('conditional');
+    }
+    const connection = connectionState(readiness, streamStatus, wasConnected);
     const title = pages.find(p => p[0] === page)?.[1];
+    const shared = {
+        page, navigate, trader: session.trader, unreadAlerts: unreadAlertCount(alerts ?? []), theme, toggleTheme, busy, onLogout, drawer,
+    };
+    const refreshButton = (
+        <button type="button" className="refresh-account" disabled={loading || busy || !backendReady} onClick={() => refresh()}>
+            <RefreshCw size={15} className={loading ? 'spin' : ''} aria-hidden="true" />Refresh
+        </button>
+    );
+    const tools = <>{refreshButton}<DeskGuide page={page} navigate={navigate} /></>;
+    const account = {
+        token, stocks, updatedAt, backendReady, hideBalances, onToggleBalances: toggleBalances, onNavigate: navigate, onLogout, tools,
+    };
     return (
-        <div
-            className={`workspace min-h-screen bg-canvas text-ink ${
-                sidebarOpen
-                    ? 'min-[721px]:grid min-[721px]:grid-cols-[204px_minmax(0,1fr)] min-[1151px]:grid-cols-[220px_minmax(0,1fr)]'
-                    : 'flex flex-col'
-            }`}
-        >
-            <aside
-                id="workspace-navigation"
-                ref={navigation.drawer}
-                hidden={!sidebarOpen}
-                inert={!sidebarOpen}
-                className={`sidebar bg-rail min-w-0 border-r border-rule px-3 py-4 ${
-                    sidebarOpen ? 'mobile-open flex flex-col' : 'hidden'
-                }`}
-            >
-                <div className="sidebar-top flex items-center justify-between px-1 pb-6">
-                    <Brand />
-                    <button
-                        type="button"
-                        ref={navigation.closeButton}
-                        className="icon-button inline-flex min-[721px]:hidden"
-                        aria-label="Close menu"
-                        onClick={() => setSidebarOpen(false)}
-                    >
-                        <X size={20} aria-hidden="true" />
-                    </button>
-                </div>
-                <div className="sidebar-label px-2 pb-3 text-[11px] uppercase tracking-widest text-secondary">WORKSPACE</div>
-                <nav aria-label="Workspace navigation">
-                    {pages.map(([key, label, Icon]) => (
-                        <button
-                            key={key}
-                            type="button"
-                            className={`nav-item min-h-10 rounded-md text-[13px] font-medium hover:bg-raised ${page === key ? 'current' : ''}`}
-                            aria-current={page === key ? 'page' : undefined}
-                            aria-label={
-                                key === 'watchlist' && unreadAlerts > 0
-                                    ? `${label} (${unreadAlerts} unread)`
-                                    : undefined
-                            }
-                            onClick={() => navigate(key)}
-                        >
-                            <Icon size={19} aria-hidden="true" />
-                            <span>{label}</span>
-                            {key === 'watchlist' && unreadAlerts > 0 && (
-                                <span className="watchlist-unread-count" aria-hidden="true">
-                                    {unreadAlerts}
-                                </span>
-                            )}
-                        </button>
-                    ))}
-                </nav>
-                <div className="sidebar-bottom mt-auto grid gap-3 pt-6">
-                    <div className="paper-box rounded-md border border-rule bg-panel p-3">
-                        <span className="status-dot" aria-hidden="true" /> PAPER ACCOUNT<p>INR · Virtual funds only</p>
-                    </div>
-                    <div className="profile flex min-w-0 items-center gap-2 border-t border-rule pt-3">
-                        <CircleUserRound size={26} aria-hidden="true" />
-                        <span>
-                            <strong>{session.trader.displayName}</strong>
-                            <small>{session.trader.email}</small>
-                        </span>
-                    </div>
-                    <button
-                        type="button"
-                        className="nav-item min-h-10 rounded-md text-[13px] font-medium hover:bg-raised"
-                        disabled={busy}
-                        onClick={() => onLogout()}
-                    >
-                        <LogOut size={18} aria-hidden="true" /> Sign out
-                    </button>
-                </div>
-            </aside>
-            {navigation.narrow && sidebarOpen && (
-                <button
-                    type="button"
-                    tabIndex={-1}
-                    className="mobile-overlay"
-                    aria-label="Close menu"
-                    onClick={() => setSidebarOpen(false)}
-                />
-            )}
-            <div className="workspace-main flex min-w-0 flex-1 flex-col" inert={navigation.narrow && sidebarOpen}>
-                <header className="topbar flex h-12 items-center justify-between gap-2 border-b border-rule bg-rail
-                    px-3 min-[721px]:px-4 xl:px-5">
-                    <div className="topbar-left flex min-w-0 items-center gap-2.5">
-                        <button
-                            type="button"
-                            className="icon-button inline-flex shrink-0 items-center justify-center"
-                            ref={navigation.trigger}
-                            aria-controls="workspace-navigation"
-                            aria-expanded={sidebarOpen}
-                            aria-label={sidebarOpen ? 'Close menu' : 'Open menu'}
-                            onClick={toggleSidebar}
-                        >
-                            <Menu size={20} aria-hidden="true" />
-                        </button>
-                        {!sidebarOpen && (
-                            <span className="inline-flex shrink-0 items-center gap-1.5 text-sm font-semibold tracking-tight text-ink">
-                                <span
-                                    className="grid h-6 w-6 place-items-center rounded bg-action text-action-ink"
-                                    aria-hidden="true"
-                                >
-                                    <Activity size={14} strokeWidth={2.5} />
-                                </span>
-                                <span>
-                                    trade<span className="text-action">flow</span>
-                                </span>
-                            </span>
-                        )}
-                        <span className="breadcrumb">
-                            Workspace <span>/</span> {title}
-                        </span>
-                    </div>
-                    <div className="topbar-actions flex min-w-0 items-center gap-2">
-                        <span
-                            className="mode-tag"
-                            role="status"
-                            title="Simulated quotes; REST refresh is retained as a recovery path."
-                        >
-                            <span className="status-dot" aria-hidden="true" /> SIM · {streamStatus === 'connected'
-                                ? 'SOCKET'
-                                : streamStatus === 'connecting' ? 'CONNECTING' : 'POLLING'}
-                        </span>
-                        <button
-                            type="button"
-                            className="icon-button"
-                            aria-label="Toggle theme"
-                            onClick={toggleTheme}
-                        >
-                            {theme === 'dark' ? <Sun size={18} aria-hidden="true" /> : <Moon size={18} aria-hidden="true" />}
-                        </button>
-                        <button
-                            type="button"
-                            className="outline-button refresh min-h-9 rounded-md border border-rule px-3
-                                py-2 text-xs font-medium hover:bg-raised disabled:opacity-50"
-                            aria-label="Refresh account"
-                            disabled={loading || busy || !backendReady}
-                            onClick={() => refresh()}
-                        >
-                            <RefreshCw size={16} className={loading ? 'spin' : ''} aria-hidden="true" />
-                            <span>Refresh</span>
-                        </button>
-                    </div>
-                </header>
-                <main
-                    className={`workspace-content mx-auto min-w-0 w-full flex-1 ${
-                        page === 'market'
-                            ? 'max-w-[1920px] px-3 pb-3 pt-2.5 min-[721px]:px-4 xl:px-5'
-                            : 'max-w-[1680px] px-4 pb-9 pt-5 min-[721px]:px-5 xl:px-7'
-                    }`}
-                >
-                    {page === 'market' ? (
-                        <h1 className="mb-2 text-base font-semibold tracking-tight text-ink min-[721px]:sr-only">
-                            {title}
-                        </h1>
-                    ) : page === 'overview' ||
-                      page === 'portfolio' ||
-                      page === 'analytics' ||
-                      page === 'research' ||
-                      page === 'conditional' ||
-                      page === 'orders' ? null : page === 'watchlist' ? (
-                        <div className="mb-4 flex flex-wrap items-baseline justify-between gap-2">
-                            <h1 className="text-xl font-semibold tracking-tight text-ink">
-                                {title}
-                            </h1>
-                            <p className="text-xs text-secondary">
-                                Save favorite instruments and monitor simulated price targets.
-                            </p>
-                        </div>
-                    ) : (
-                        <div className="page-heading mb-6 flex flex-col items-start gap-3 min-[721px]:flex-row
-                            min-[721px]:items-center min-[721px]:justify-between">
-                            <div>
-                                <div className="eyebrow">TRADEFLOW / {title.toUpperCase()}</div>
-                                <h1>{title}</h1>
-                            </div>
-                        </div>
-                    )}
-                    <BackendConnection hideWhenReady className="mb-3" />
-                    <Notice error>{error}</Notice>
-                    <Notice>{message}</Notice>
-                    {stale && portfolio && (
-                        <Notice error>
-                            {backendReady
-                                ? 'Account data is stale. Trading is paused until Refresh succeeds.'
-                                : 'Showing last loaded data. Trading is paused until connection returns.'}
-                        </Notice>
-                    )}
+        <div data-view={page} data-theme={theme} className="workspace desk">
+            <TopNav {...shared} select={select} stocks={stocks} cash={portfolio?.cashBalance} watch={watch}
+                hideBalances={hideBalances} connection={connection}
+                tools={page === 'market' && roomyNav && (
+                    <MarketTools mode={tradingView.mode} onMode={mode => setTradingView({ mode })} navigate={navigate} />
+                )} />
+            <NavDrawer {...shared} />
+            <div className="workspace-main" inert={drawer.open}>
+                <main className="workspace-content">
+                    {!portfolio && <div className="page-tools">{tools}</div>}
+                    {(page === 'market' || !portfolio) && <h1 className="sr-only">{title}</h1>}
+                    <BackendConnection note={portfolio && 'You are seeing the last loaded figures. Trading is paused until the connection returns.'} />
+                    {/* Market & Trade shows these beside the order that caused them. */}
+                    {(page !== 'market' || !portfolio) && <>{backendReady && <Notice error>{error}</Notice>}<Notice>{message}</Notice></>}
+                    {stale && portfolio && backendReady && <Notice error>These figures may be out of date. Trading is paused until Refresh succeeds.</Notice>}
                     {pending?.unavailable && (
                         <Notice error>
-                            Cannot read saved orders. Restore browser storage and check your history.
+                            Your browser’s storage can’t be read, so new market orders are paused. Allow storage for this site, then check Order History.
                         </Notice>
                     )}
                     {pending && !pending.unavailable && !busy && (
-                        <div className="conditional-recovery flex flex-wrap items-center gap-3 rounded-lg border
-                            border-rule bg-panel px-4 py-3" role="alert">
-                            <span>
-                                Unverified {pending.side} order of {pending.quantity} {pending.symbol}.
-                                {' '}Check the receipt before placing another order.
-                                {order.missing && ' No receipt yet. Retrying may fill at the current price.'}
-                            </span>
-                            <button
-                                type="button"
-                                className="outline-button min-h-9 rounded-md border border-rule px-3 py-2
-                                    text-xs font-medium hover:bg-raised disabled:opacity-50"
-                                disabled={loading || !backendReady}
-                                onClick={order.check}
-                            >
-                                Check receipt
-                            </button>
-                            {order.missing && (
-                                <button
-                                    type="button"
-                                    className="outline-button min-h-9 rounded-md border border-rule px-3
-                                        py-2 text-xs font-medium hover:bg-raised disabled:opacity-50"
-                                    disabled={loading || stale || !backendReady}
-                                    onClick={order.retry}
-                                >
-                                    Retry same order
-                                </button>
-                            )}
-                        </div>
-                    )}
-                    {page !== 'watchlist' && unreadAlerts > 0 && (
-                        <div className="watchlist-banner mb-4 flex flex-wrap items-center justify-between gap-2
-                            rounded-lg border border-rule bg-panel px-4 py-3" role="status">
-                            <span>
-                                {unreadAlerts} unread price {unreadAlerts === 1 ? 'alert' : 'alerts'}.
-                            </span>
-                            <button
-                                type="button"
-                                className="text-button gap-1.5 text-sm font-medium text-action hover:underline"
-                                onClick={() => navigate('watchlist')}
-                            >
-                                View alerts <ArrowUpRight size={16} aria-hidden="true" />
-                            </button>
+                        <div className="co-retry" role="alert">
+                            <p>
+                                <b>We could not confirm your {pending.side} order for {pending.quantity} {pending.symbol}.</b>{' '}
+                                {!order.missing ? 'Check it before you place another.'
+                                    : pending.expectedPrice === undefined ? 'No trade was found for it.'
+                                        : `No trade has been found yet. Retrying fills only at ${inr(pending.expectedPrice)}.`}
+                            </p>
+                            <div>
+                                <button type="button" className="ov-button" disabled={loading || !backendReady} onClick={order.check}>Check order</button>
+                                {order.missing && (
+                                    <button type="button" className="ov-button" disabled={loading || stale || !backendReady} onClick={order.retry}>
+                                        {pending.expectedPrice === undefined ? 'Clear and review again' : 'Retry same order'}
+                                    </button>
+                                )}
+                            </div>
                         </div>
                     )}
                     {!portfolio ? (
                         loading && backendReady ? (
-                            <Loading label="Connecting to your trading account…" />
+                            page === 'overview' ? <OverviewSkeleton /> : page === 'market' ? <MarketSkeleton /> : <PageSkeleton />
                         ) : (
                             <Empty
-                                title="Account unavailable"
+                                title="Your account could not be loaded"
                                 description={
                                     backendReady
-                                        ? 'Use Refresh to reconnect.'
-                                        : 'Waiting for connection to load your account.'
+                                        ? 'Use Refresh to try again.'
+                                        : 'It will appear as soon as TradeFlow reconnects.'
                                 }
                             />
                         )
@@ -440,96 +281,67 @@ export default function Workspace({ session, onLogout, theme, toggleTheme }) {
                                     portfolio={portfolio}
                                     stocks={stocks}
                                     history={history}
-                                    symbol={symbol}
-                                    unreadAlerts={unreadAlerts}
-                                    watchlistCount={watchlist.snapshot?.items?.length ?? 0}
+                                    token={token}
+                                    alerts={alerts}
+                                    updatedAt={updatedAt}
+                                    backendReady={backendReady}
+                                    hideBalances={hideBalances}
+                                    onToggleBalances={toggleBalances}
                                     onNavigate={navigate}
                                     onSelect={select}
+                                    onLogout={onLogout}
+                                    tools={tools}
                                 />
                             )}
                             {page === 'market' && (
-                                <div className="grid min-w-0 grid-cols-1 gap-3
-                                    min-[900px]:grid-cols-[minmax(0,1.45fr)_minmax(268px,1fr)]
-                                    min-[1180px]:grid-cols-[minmax(204px,18fr)_minmax(0,58fr)_minmax(272px,24fr)]
-                                    min-[1180px]:gap-0 min-[1180px]:divide-x min-[1180px]:divide-rule
-                                    min-[1180px]:overflow-hidden min-[1180px]:rounded-lg
-                                    min-[1180px]:border min-[1180px]:border-rule min-[1180px]:bg-panel">
-                                    <div className="min-w-0 min-[900px]:col-span-full min-[1180px]:col-span-1">
-                                        <MarketWatch stocks={stocks} selected={symbol} onSelect={select} />
-                                    </div>
-
-                                    <div className="min-w-0">
-                                        <PriceHistory stock={selected} backendReady={backendReady} />
-                                    </div>
-
-                                    <div className="grid min-w-0 grid-cols-1 content-start gap-3
-                                        min-[640px]:grid-cols-2 min-[900px]:grid-cols-1
-                                        min-[1180px]:gap-0 min-[1180px]:divide-y min-[1180px]:divide-rule">
-                                        <section className="panel min-w-0 overflow-hidden rounded-lg border
-                                            border-rule bg-panel min-[1180px]:rounded-none min-[1180px]:border-0">
-                                            <div className="flex min-h-[58px] items-center justify-between gap-2
-                                                border-b border-rule px-3.5 py-2">
-                                                <h2 className="text-xs font-semibold uppercase tracking-wider text-ink">
-                                                    Order ticket
-                                                </h2>
-                                                <span className="mode-tag">PAPER</span>
-                                            </div>
-
-                                            {selected ? (
-                                                <OrderTicket
-                                                    key={selected.symbol}
-                                                    stock={selected}
-                                                    portfolio={portfolio}
-                                                    busy={busy || loading}
-                                                    uncertain={stale || !backendReady || Boolean(pending)}
-                                                    onTrade={execute}
-                                                />
-                                            ) : (
-                                                <Empty
-                                                    title="Select a stock"
-                                                    description="Choose a symbol from Market watch."
-                                                />
-                                            )}
-                                        </section>
-
-                                        <PositionPanel
-                                            stock={selected}
-                                            portfolio={portfolio}
-                                            onNavigateConditional={() => navigate('conditional')}
-                                        />
-                                    </div>
-                                </div>
-                            )}
-                            {page === 'portfolio' && (
-                                <PortfolioView
+                                <MarketTrade
+                                    token={token}
+                                    stocks={stocks}
+                                    symbol={symbol}
                                     portfolio={portfolio}
+                                    history={history}
+                                    watchlist={watchlist}
+                                    order={order}
+                                    desk={orderDesk}
+                                    view={tradingView}
+                                    onView={setTradingView}
+                                    updatedAt={updatedAt}
+                                    loading={loading}
+                                    stale={stale}
+                                    backendReady={backendReady}
+                                    message={message}
+                                    error={error}
+                                    onClearMessage={() => setMessage('')}
+                                    onClearError={() => setError('')}
+                                    onRefresh={() => refresh()}
+                                    onQuoteMoved={() => refresh(true)}
                                     onSelect={select}
                                     onNavigate={navigate}
+                                    onLogout={onLogout}
+                                    startSide={startSide}
                                 />
                             )}
+                            {page === 'portfolio' && (
+                                <PortfolioView {...account} portfolio={portfolio} watchlist={watchlist}
+                                    onTrade={trade} onPlan={planOrder} />
+                            )}
                             {page === 'analytics' && (
-                                <Suspense fallback={<Loading label="Loading performance…" />}>
-                                    <PortfolioAnalytics token={token} portfolio={portfolio}
-                                        backendReady={backendReady} onLogout={onLogout} />
+                                <Suspense fallback={<PageSkeleton />}>
+                                    <PortfolioAnalytics {...account} />
                                 </Suspense>
                             )}
                             {page === 'research' && (
-                                <Suspense fallback={<Loading label="Loading strategy lab…" />}>
-                                    <ResearchLab token={token} stocks={stocks}
-                                        backendReady={backendReady} onLogout={onLogout} />
+                                <Suspense fallback={<PageSkeleton />}>
+                                    <ResearchLab token={token} stocks={stocks} symbol={symbol}
+                                        backendReady={backendReady} onLogout={onLogout} tools={tools} />
                                 </Suspense>
                             )}
                             {page === 'watchlist' && (
-                                <Watchlist
-                                    token={token}
-                                    stocks={stocks}
-                                    state={watchlist}
-                                    backendReady={backendReady}
-                                    onSelect={select}
-                                    onLogout={onLogout}
-                                />
+                                <Watchlist token={token} stocks={stocks} state={watchlist} symbol={symbol} view={tradingView} onView={setTradingView}
+                                    updatedAt={updatedAt} backendReady={backendReady} onTrade={select} onLogout={onLogout} tools={tools} />
                             )}
                             <ConditionalOrders
+                                ref={orderDesk}
                                 token={token}
                                 stocks={stocks}
                                 portfolio={portfolio}
@@ -537,26 +349,35 @@ export default function Workspace({ session, onLogout, theme, toggleTheme }) {
                                 tradingPaused={busy || stale || !backendReady || Boolean(pending)}
                                 backendReady={backendReady}
                                 selectedSymbol={symbol}
-                                onRefresh={refresh}
+                                onRefresh={() => refresh()}
                                 onLogout={onLogout}
+                                view={tradingView}
+                                onView={setTradingView}
+                                updatedAt={updatedAt}
+                                plan={plan}
+                                tools={tools}
                             />
                             {page === 'orders' && (
-                                <TradeHistory
-                                    history={history}
-                                    stocks={stocks}
-                                    busy={loading || busy || !backendReady}
-                                    onPage={p => refresh(p)}
-                                    onRefresh={() => refresh(history?.page ?? 0)}
-                                />
+                                <TradeHistory {...account} history={history} portfolio={portfolio} onSelect={select} onTrade={trade} />
                             )}
                         </PanelBoundary>
                     )}
                 </main>
-                <footer className="workspace-footer flex flex-wrap justify-between gap-3 border-t border-rule px-4
-                    py-4 text-xs text-secondary">
-                    TRADEFLOW / MARKET LAB <span>Simulated prices · Educational use only</span>
+                <footer className="workspace-footer">
+                    <span>TradeFlow is for learning. Prices are simulated, no real money is used, and nothing here is investment advice.</span>
                 </footer>
             </div>
+            <BottomNav page={page} navigate={navigate} drawer={drawer} />
+            {note}
+            {reached && page !== 'watchlist' && (
+                <div className="mk-toasts tn-toasts">
+                    <Toast text={reached.length === 1
+                        ? `${stocks.find(stock => stock.symbol === reached[0].symbol)?.companyName ?? reached[0].symbol} reached your alert price of ${inr(reached[0].targetPrice)}.`
+                        : `${reached.length} of your price alerts went off.`}
+                    action={{ label: 'View', run: () => { setReached(null); navigate('watchlist'); } }} onClose={() => setReached(null)} />
+                </div>
+            )}
+            {expired && <SessionLock email={session.trader.email} onUnlock={onUnlock} onSignOut={() => onLogout()} />}
         </div>
     );
 }

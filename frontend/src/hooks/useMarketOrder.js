@@ -22,6 +22,8 @@ export default function useMarketOrder({
     const [pending, setPending] = useState(() => loadIntent(storageKey));
     const [missing, setMissing] = useState(false);
     const [busy, setBusy] = useState(false);
+    // The last review the server refused because the price had moved.
+    const [repriced, setRepriced] = useState(null);
     const active = useRef(null);
 
     useEffect(() => {
@@ -52,12 +54,12 @@ export default function useMarketOrder({
         setError('');
         setMessage('');
         setMissing(false);
-        const { side, symbol, quantity, key } = intent;
+        const { side, symbol, quantity, expectedPrice, key } = intent;
         const token = session.accessToken;
         try {
             const receipt = lookup
                 ? await api.receipt(token, intent, controller.signal)
-                : await api.trade(token, side, { symbol, quantity }, key, controller.signal);
+                : await api.trade(token, side, { symbol, quantity, expectedPrice }, key, controller.signal);
             if (controller.signal.aborted) return;
             clear(intent);
             const fill = receipt.trade;
@@ -81,6 +83,14 @@ export default function useMarketOrder({
             if (!lookup && !isUncertain(failure) && (!pending || rejected)) {
                 clear(intent);
             }
+            if (failure.code === 'QUOTE_CHANGED') {
+                // Nothing was traded. Load the new quote; only the trader can confirm it.
+                setRepriced({ side, symbol, quantity, price: expectedPrice, quotedAt: intent.quotedAt });
+                await refresh();
+                if (controller.signal.aborted) return;
+                setError(`Your ${symbol} order was not placed because the price changed.`);
+                return;
+            }
             setError(failure.message);
         } finally {
             active.current = null;
@@ -88,8 +98,9 @@ export default function useMarketOrder({
         }
     }
 
-    function execute(side, symbol, quantity) {
-        if (!backendReady || pending || active.current || stale) return false;
+    /** Submit a reviewed order. It fills at the reviewed price or not at all. */
+    function execute({ side, symbol, quantity, price, quotedAt }) {
+        if (!(price > 0) || !backendReady || pending || active.current || stale) return false;
         if (readLock.current) {
             setError('Refreshing account quotes — please confirm your order again.');
             return false;
@@ -101,25 +112,40 @@ export default function useMarketOrder({
         }
         let intent;
         try {
-            intent = { side, symbol, quantity, key: crypto.randomUUID() };
+            intent = {
+                side, symbol, quantity, expectedPrice: price, quotedAt, key: crypto.randomUUID(),
+            };
             localStorage.setItem(storageKey, JSON.stringify(intent));
         } catch {
             setError('Trading requires HTTPS or localhost and writable browser storage.');
             return false;
         }
+        setRepriced(null);
         setPending(intent);
         resolve(intent, false);
         return true;
     }
 
     return {
-        pending, busy, execute, missing,
+        pending, busy, execute, missing, repriced,
+        dismissRepriced: () => {
+            if (!repriced) return;
+            setRepriced(null);
+            setError('');
+        },
         check: () => {
             if (!backendReady) return;
             return resolve(pending, true);
         },
         retry: () => {
-            if (backendReady && missing && !stale) return resolve(pending, false);
+            if (!backendReady || !missing || stale) return;
+            if (pending.expectedPrice === undefined) {
+                // Saved before price protection: resending it could fill at any price.
+                clear(pending);
+                setMessage('The unverified order was not found. Review it again to place it.');
+                return;
+            }
+            return resolve(pending, false);
         },
     };
 }

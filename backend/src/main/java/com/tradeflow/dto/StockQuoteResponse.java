@@ -10,6 +10,7 @@ public record StockQuoteResponse(
         String companyName,
         BigDecimal price,
         BigDecimal lastChangePercent,
+        BigDecimal tickSize,
         String currency,
         String marketDataMode,
         Instant updatedAt
@@ -17,7 +18,7 @@ public record StockQuoteResponse(
     public static StockQuoteResponse from(StockQuote quote) {
         return new StockQuoteResponse(
                 quote.getSymbol(), quote.getCompanyName(), quote.getPrice(),
-                quote.getLastChangePercent(), "INR", "SIMULATED", quote.getUpdatedAt()
+                quote.getLastChangePercent(), quote.getTickSize(), "INR", "SIMULATED", quote.getUpdatedAt()
         );
     }
 }

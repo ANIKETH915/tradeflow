@@ -1,279 +1,236 @@
-import { useEffect, useState } from 'react';
-import { ArrowDownLeft, ArrowUpRight, ShieldCheck } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { ChevronDown, X } from 'lucide-react';
 
-import {
-    inr,
-    multiplyPaise,
-    paiseToNumber,
-    parsePaise,
-    pct,
-    tone,
-    validateQuantity,
-} from '../utils/format.js';
-import { Notice } from './Feedback.jsx';
+import Explain from './Explain.jsx';
+import { Impact, problemOf, Reward } from './OrderImpact.jsx';
+import QuantityPicker from './QuantityPicker.jsx';
+import OrderReview from './OrderReview.jsx';
+import { ExpiryFields, PriceFields } from './OrderFields.jsx';
+import { useOrderPreviews } from './OrderPreview.jsx';
+import { buildOrder, buildPreviews, newOrderId, orderChoices } from '../services/conditionalOrdersApi.js';
+import { inr, parsePaise, validateQuantity } from '../utils/format.js';
+import { samePrice } from '../utils/orderReview.js';
+import { changeDraft, impactOf, orderLimit, serverType, TICKET_TYPES, typesFor } from '../utils/ticket.js';
 
-const PRESET_QUANTITIES = ['1', '5', '10', '25'];
-
-export default function OrderTicket({ stock, portfolio, busy, uncertain, onTrade }) {
-    const [side, setSide] = useState('buy');
-    const [quantity, setQuantity] = useState('1');
+export default function OrderTicket({
+    token, stock, portfolio, draft, onDraft, advanced, busy, paused, repriced, reviewAsked, closeButton,
+    onClose, onTrade, onPlace, onDismissRepriced, onQuoteMoved, onReviewHandled, onNavigate,
+}) {
     const [reviewed, setReviewed] = useState(null);
-    const [reviewNotice, setReviewNotice] = useState('');
+    const [placing, setPlacing] = useState(null);
+    const [note, setNote] = useState('');
+    const [formError, setFormError] = useState('');
+    const [more, setMore] = useState(false);
+    const quantityInput = useRef(null);
 
-    const holdingsReady = Array.isArray(portfolio?.holdings);
-    const owned = holdingsReady
-        ? (portfolio.holdings.find((holding) => holding.symbol === stock.symbol)?.quantity ?? 0)
-        : 0;
-    const valid = validateQuantity(quantity);
-    const pricePaise = parsePaise(stock.price);
-    const cashPaise = parsePaise(portfolio?.cashBalance);
-    const estimatePaise = valid ? multiplyPaise(stock.price, quantity) : null;
-    const estimate = estimatePaise !== null ? paiseToNumber(estimatePaise) : null;
-    const isBuy = side === 'buy';
-    const allowed =
-        holdingsReady &&
-        valid &&
-        estimatePaise !== null &&
-        (isBuy
-            ? cashPaise !== null && estimatePaise <= cashPaise
-            : Number(quantity) <= owned);
+    const { side, type, form } = draft;
+    const buying = side === 'buy';
+    const kind = serverType(draft);
+    const holding = portfolio.holdings.find(item => item.symbol === stock.symbol);
+    const owned = holding?.quantity ?? 0;
+    // Shares and cash held for waiting orders cannot be used by another order.
+    const sellable = holding?.availableQuantity ?? 0;
+    const valid = validateQuantity(form.quantity);
+    const quantity = valid ? Number(form.quantity) : 0;
 
-    const quoteChangedDuringReview =
-        Boolean(reviewed) &&
-        (reviewed.symbol !== stock.symbol ||
-            reviewed.side !== side ||
-            reviewed.quantity !== String(quantity) ||
-            reviewed.pricePaise !== pricePaise ||
-            !allowed);
+    // A review keeps its own price. Later quotes never change it; they only make it outdated.
+    const refused = repriced?.symbol === stock.symbol ? repriced : null;
+    const market = reviewed?.kind === null ? reviewed : null;
+    const moved = Boolean(market) && !placing && (market.outdated || !samePrice(market.price, stock.price));
+    const outdated = refused ?? (moved ? market : null);
+
+    const bodies = kind ? buildPreviews(stock.symbol, kind, form)
+        : valid ? [{ symbol: stock.symbol, type: buying ? 'MARKET_BUY' : 'MARKET_SELL', quantity }] : [];
+    const preview = useOrderPreviews(token, bodies,
+        `${stock.price}|${portfolio.availableCash}|${owned}|${sellable}`, !placing && !paused && (Boolean(kind) || advanced || Boolean(market)));
+    const { previews } = preview;
+    const impact = impactOf({ draft, quantity, price: stock.price, portfolio, owned, sellable, previews });
+    // Each half of an exit plan must still be waiting for its price.
+    const planInvalid = kind === 'EXIT_PLAN' && Boolean(previews?.some(item => item.priceBasis === 'CURRENT_QUOTE'));
+    const problem = problemOf({ draft, stock, valid, quantity, impact, owned, sellable, previews, planInvalid });
+    const allowed = !problem && (kind ? true : impact.covered);
+    const previewMoved = Boolean(market) && !outdated && !placing && Boolean(previews)
+        && !samePrice(previews[0].currentPrice, market.price);
+
+    const limitPrice = kind === 'LIMIT_BUY' ? parsePaise(form.limitPrice) : parsePaise(stock.price);
+    const most = orderLimit({ side, price: limitPrice ?? 0n, cash: parsePaise(portfolio.availableCash), sellable });
 
     useEffect(() => {
-        if (!holdingsReady || !reviewed || !quoteChangedDuringReview) return;
-        const previousPrice = reviewed.priceFormatted;
-        setReviewed(null);
-        if (!allowed) {
-            setReviewNotice('Quote or account eligibility changed — review order details again.');
-        } else if (reviewed.pricePaise !== pricePaise) {
-            setReviewNotice(
-                `Simulated quote updated (${previousPrice} → ${inr(stock.price)}). Please review your order again.`
-            );
+        // Once outdated, a review stays outdated even if the price returns.
+        if (moved && !market.outdated) setReviewed({ ...market, outdated: true });
+    }, [moved, market]);
+
+    useEffect(() => {
+        if (reviewed && !moved && !placing && !allowed) {
+            setReviewed(null);
+            setNote('Your account changed, so the review was closed. Check the order again.');
         }
-    }, [holdingsReady, reviewed, quoteChangedDuringReview, allowed, pricePaise, stock.price]);
+    }, [reviewed, moved, placing, allowed]);
 
-    if (!holdingsReady) {
-        return <Notice error>Account unavailable. Refresh to verify your holdings.</Notice>;
-    }
+    useEffect(() => {
+        // The server already has a newer quote than this page.
+        if (previewMoved) onQuoteMoved();
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [previewMoved]);
 
-    const confirm = Boolean(reviewed) && !quoteChangedDuringReview;
-
-    function changeSide(next) {
-        setSide(next);
-        setReviewed(null);
-        setReviewNotice('');
-    }
-
-    function updateQuantity(next) {
-        setQuantity(next);
-        setReviewed(null);
-        setReviewNotice('');
-    }
-
-    function submit(event) {
-        event.preventDefault();
-        if (!allowed || busy || uncertain) return;
-        setReviewNotice('');
-        if (!confirm) {
-            setReviewed({
-                symbol: stock.symbol,
-                side,
-                quantity: String(quantity),
-                pricePaise,
-                priceFormatted: inr(stock.price),
-            });
-            return;
-        }
-        const started = onTrade(side, stock.symbol, Number(quantity));
-        if (started !== false) {
+    useEffect(() => {
+        // A market order has finished: filled, refused or unverified. The page reports which.
+        if (placing?.market && !busy) {
+            setPlacing(null);
             setReviewed(null);
         }
+    }, [placing, busy]);
+
+    useEffect(() => {
+        if (reviewAsked !== stock.symbol) return;
+        onReviewHandled();
+        if (allowed && !busy && !paused) review();
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [reviewAsked]);
+
+    function discard() {
+        setReviewed(null);
+        setNote('');
+        setFormError('');
+        onDismissRepriced();
+    }
+    function change(patch) {
+        discard();
+        onDraft(changeDraft(draft, patch));
+    }
+    function review(again) {
+        const next = again ?? { side, quantity };
+        discard();
+        if (again) onDraft(changeDraft({ ...draft, type: 'MARKET' }, { side: again.side, form: { quantity: String(again.quantity) } }));
+        setReviewed({
+            kind: null, side: next.side, symbol: stock.symbol, quantity: next.quantity, price: stock.price,
+            quotedAt: stock.updatedAt, reviewedAt: performance.now(),
+        });
+    }
+    function submit(event) {
+        event.preventDefault();
+        if (busy || paused || problem || outdated || placing) return;
+        if (!kind) {
+            review();
+            return;
+        }
+        let order;
+        try {
+            order = buildOrder(newOrderId(), stock.symbol, kind, form);
+        } catch {
+            setFormError('Placing orders needs localhost or a secure HTTPS connection.');
+            return;
+        }
+        if (order.error) {
+            setFormError(order.error);
+            return;
+        }
+        discard();
+        setReviewed({ kind, order, side, symbol: stock.symbol, quantity, price: stock.price, reviewedAt: performance.now() });
+    }
+    async function confirm() {
+        const summary = { impact, previews, price: reviewed.price };
+        setNote('');
+        if (!reviewed.kind) {
+            setPlacing({ ...summary, market: true });
+            if (onTrade(reviewed) === false) {
+                setPlacing(null);
+                setNote('Your account was refreshing. Please confirm again.');
+            }
+            return;
+        }
+        setPlacing(summary);
+        const problemText = await onPlace(reviewed.order, reviewed.kind);
+        setPlacing(null);
+        if (problemText) setNote(problemText);
+        else setReviewed(null);
     }
 
+    const listed = advanced ? typesFor(side) : ['MARKET', 'LIMIT', ...(['MARKET', 'LIMIT'].includes(type) ? [] : [type])];
+    const [, term, explanation] = TICKET_TYPES[type];
+    const message = formError || (form.quantity === '' ? 'Enter how many shares you want.' : problem);
+
     return (
-        <form className="ticket grid gap-2 px-3.5 pb-3 pt-2" onSubmit={submit}>
-            <div className="flex items-center justify-between gap-2 rounded-md border border-rule bg-canvas px-2.5 py-1.5">
-                <div className="flex min-w-0 items-center gap-2.5">
-                    <span
-                        className="grid h-8 w-8 shrink-0 place-items-center rounded-md bg-raised text-xs font-semibold text-action"
-                        aria-hidden="true"
-                    >
-                        {stock.symbol.slice(0, 2)}
-                    </span>
-                    <div className="min-w-0">
-                        <strong className="block truncate text-sm font-semibold text-ink">
-                            {stock.symbol}
-                        </strong>
-                        <small className="block truncate text-[11px] text-secondary">
-                            {stock.companyName}
-                        </small>
+        <>
+            <header className="mk-panel-title">
+                <div>
+                    <h2 id="mk-ticket" tabIndex={-1}>Order ticket <span>{stock.symbol}</span></h2>
+                    <p>{stock.companyName} · {inr(stock.price)}</p>
+                </div>
+                {onClose && <button type="button" ref={closeButton} className="mk-close-button" aria-label="Close order ticket" onClick={onClose}><X aria-hidden="true" /></button>}
+            </header>
+            <form className="mk-ticket" onSubmit={submit} noValidate>
+                <div className="mk-sides" role="group" aria-label="Buy or sell">
+                    <button type="button" data-side="buy" aria-pressed={buying} disabled={busy} onClick={() => change({ side: 'buy' })}>Buy</button>
+                    <button type="button" data-side="sell" aria-pressed={!buying} disabled={busy} onClick={() => change({ side: 'sell' })}>Sell</button>
+                </div>
+
+                <div className="mk-field">
+                    <span className="mk-label-row"><label htmlFor="mk-type">Order type</label><Explain term={term} /></span>
+                    <select id="mk-type" value={type} disabled={busy} onChange={event => change({ type: event.target.value })}>
+                        {listed.map(key => <option key={key} value={key}>{TICKET_TYPES[key][0]}</option>)}
+                    </select>
+                    <small>{explanation}</small>
+                </div>
+
+                <QuantityPicker value={form.quantity} most={most} disabled={busy} inputRef={quantityInput}
+                    problem={message ? 'mk-problem' : undefined} onChange={next => change({ form: { quantity: next } })} />
+
+                {kind && (
+                    <div className="mk-terms">
+                        <PriceFields type={kind} form={form} disabled={busy} quote={stock.price} onChange={next => change({ form: next })} />
+                        <ExpiryFields form={form} disabled={busy} onChange={next => change({ form: next })} />
                     </div>
-                </div>
-                <div className="shrink-0 text-right tabular-nums">
-                    <strong className="block text-sm font-semibold text-ink">
-                        {inr(stock.price)}
-                    </strong>
-                    <small className={`block text-[11px] font-medium ${tone(stock.lastChangePercent)}`}>
-                        {pct(stock.lastChangePercent)}
-                    </small>
-                </div>
-            </div>
-
-            <div>
-                <div className="order-switch grid grid-cols-2 gap-1 rounded-md border border-rule bg-canvas p-1">
-                    <button
-                        type="button"
-                        aria-pressed={isBuy}
-                        className={isBuy ? 'active buy' : ''}
-                        onClick={() => changeSide('buy')}
-                        disabled={busy}
-                    >
-                        <ArrowDownLeft size={15} aria-hidden="true" /> Buy
-                    </button>
-                    <button
-                        type="button"
-                        aria-pressed={!isBuy}
-                        className={!isBuy ? 'active sell' : ''}
-                        onClick={() => changeSide('sell')}
-                        disabled={busy}
-                    >
-                        <ArrowUpRight size={15} aria-hidden="true" /> Sell
-                    </button>
-                </div>
-                <p className="mt-1 text-[11px] text-secondary">
-                    {isBuy
-                        ? 'Buy virtual shares using your available INR cash.'
-                        : `Sell shares from your current ${stock.symbol} holding.`}
-                </p>
-            </div>
-
-            <div className="grid gap-1.5">
-                <div className="flex items-center justify-between gap-2">
-                    <label
-                        htmlFor={`qty-${stock.symbol}`}
-                        className="text-xs font-semibold text-ink"
-                    >
-                        Quantity (shares)
-                    </label>
-                    <div className="flex items-center gap-1" aria-label="Quick quantity presets">
-                        {PRESET_QUANTITIES.map((preset) => (
-                            <button
-                                key={preset}
-                                type="button"
-                                disabled={busy}
-                                onClick={() => updateQuantity(preset)}
-                                className={`rounded border px-2 py-0.5 text-[11px] font-medium tabular-nums transition-colors ${
-                                    String(quantity) === preset
-                                        ? 'border-action bg-raised text-action'
-                                        : 'border-rule bg-canvas text-secondary hover:text-ink'
-                                }`}
-                            >
-                                {preset}
-                            </button>
-                        ))}
-                    </div>
-                </div>
-
-                <input
-                    id={`qty-${stock.symbol}`}
-                    className="min-h-9 w-full min-w-0 rounded-md border border-rule bg-canvas px-3 py-1.5 text-sm font-medium tabular-nums text-ink focus:border-action focus:outline-none focus:ring-2 focus:ring-action/20"
-                    type="number"
-                    min="1"
-                    max="1000000"
-                    step="1"
-                    required
-                    value={quantity}
-                    onChange={(event) => updateQuantity(event.target.value)}
-                    disabled={busy}
-                />
-                {!valid && (
-                    <p className="text-[11px] text-[var(--bad)]" role="alert">
-                        Enter a whole number of shares from 1 to 1,000,000.
-                    </p>
                 )}
-            </div>
 
-            <div className="ticket-lines grid gap-2 rounded-md border border-rule bg-canvas/60 px-3 py-2.5 text-xs">
-                <div className="flex items-center justify-between gap-2">
-                    <span className="text-secondary">
-                        {isBuy ? 'Estimated cost' : 'Estimated proceeds'}
-                    </span>
-                    <strong className="text-sm font-semibold tabular-nums text-ink">
-                        {inr(estimate)}
-                    </strong>
-                </div>
-                <div className="flex items-center justify-between gap-2 border-t border-rule/70 pt-2">
-                    <span className="text-secondary">Available cash</span>
-                    <span className="font-medium tabular-nums text-ink">
-                        {inr(portfolio.cashBalance)}
-                    </span>
-                </div>
-                <div className="flex items-center justify-between gap-2">
-                    <span className="text-secondary">Available shares</span>
-                    <span className="font-medium tabular-nums text-ink">
-                        {owned}
-                    </span>
-                </div>
-            </div>
-
-            {!allowed && valid && (
-                <Notice error>
-                    {isBuy
-                        ? 'Estimated cost exceeds your available virtual cash.'
-                        : owned === 0
-                          ? `You do not own any ${stock.symbol} shares to sell.`
-                          : `Quantity exceeds your ${owned} owned ${stock.symbol} ${
-                                owned === 1 ? 'share' : 'shares'
-                            }.`}
-                </Notice>
-            )}
-
-            {reviewNotice && !confirm && <Notice>{reviewNotice}</Notice>}
-
-            {confirm && (
-                <Notice>
-                    Step 2 of 2: Confirm {side} of {quantity} {stock.symbol}{' '}
-                    {Number(quantity) === 1 ? 'share' : 'shares'} at {inr(stock.price)}.
-                </Notice>
-            )}
-
-            <div className="grid gap-2">
-                <button
-                    type="submit"
-                    className={`primary-button full inline-flex min-h-10 w-full items-center justify-center gap-2 rounded-md px-4 py-2.5 text-sm font-semibold ${
-                        !isBuy ? 'sell-button' : ''
-                    }`}
-                    disabled={!allowed || busy || uncertain}
-                >
-                    {busy ? 'Submitting…' : confirm ? `Confirm ${side} order` : `Review ${side} order`}
-                    {isBuy ? (
-                        <ArrowDownLeft size={16} aria-hidden="true" />
-                    ) : (
-                        <ArrowUpRight size={16} aria-hidden="true" />
+                <p className="mk-power">
+                    <span>{buying ? 'Available cash' : 'Available shares'}<Explain term={buying ? 'cash' : 'shares'} /></span>
+                    <b>{buying ? inr(portfolio.availableCash) : sellable.toLocaleString('en-IN')}</b>
+                    {(buying ? portfolio.reservedCash : holding?.reservedQuantity) > 0 && (
+                        <small>{buying ? inr(portfolio.reservedCash) : holding.reservedQuantity.toLocaleString('en-IN')} more held for waiting orders</small>
                     )}
-                </button>
-                {confirm && (
-                    <button
-                        type="button"
-                        className="text-button justify-center py-1 text-xs font-medium text-action hover:underline"
-                        onClick={() => setReviewed(null)}
-                    >
-                        Cancel review
-                    </button>
-                )}
-            </div>
+                </p>
 
-            <p className="ticket-foot flex items-start gap-2 text-[11px] leading-relaxed text-secondary">
-                <ShieldCheck size={14} className="mt-0.5 shrink-0 text-action" aria-hidden="true" />
-                <span>Virtual INR funds only · Server determines execution price.</span>
-            </p>
-        </form>
+                <section className="mk-preview" aria-label="Before and after this trade" aria-busy={preview.loading}>
+                    <h3>Before and after <small>Estimate</small></h3>
+                    <Impact {...{ impact, draft, quantity }} />
+                    {kind && !previews && !problem && <p>{preview.loading ? 'Working out the result…' : preview.error || 'Enter a price to see the result.'}</p>}
+                    {kind && previews && !impact.waiting && !planInvalid && <p>The current price already meets this order, so it would fill right away.</p>}
+                </section>
+                {advanced && previews && !problem && <Reward previews={previews} />}
+
+                {message && <p className="mk-error" id="mk-problem" role="alert">{message}</p>}
+                {note && !reviewed && <p className="mk-hint" role="status">{note}</p>}
+                {paused && (
+                    <p className="mk-hint" role="status">{paused.text}{paused.page && <button type="button" onClick={() => onNavigate(paused.page)}>Check it now</button>}</p>
+                )}
+
+                <button type="submit" className="mk-submit" data-side={side} disabled={busy || Boolean(paused) || Boolean(problem)}>
+                    {busy ? 'Working…' : `Review ${kind ? orderChoices[kind].toLowerCase() : `${side} order`}`}
+                </button>
+                <p className="mk-safe">Virtual money only. You review every order before it is placed.</p>
+
+                {!advanced && (
+                    <div className="mk-more">
+                        <button type="button" aria-expanded={more} aria-controls="mk-more" onClick={() => setMore(!more)}>More ways to sell <small>Stop-loss, trailing stop, exit plan</small><ChevronDown aria-hidden="true" /></button>
+                        {more && (
+                            <ul id="mk-more">
+                                {['STOP_LOSS', 'STOP_LIMIT', 'TRAILING_STOP', 'EXIT_PLAN'].map(key => (
+                                    <li key={key}><button type="button" aria-pressed={type === key} disabled={busy} onClick={() => { setMore(false); change({ side: 'sell', type: key }); document.getElementById('mk-type')?.focus(); }}>
+                                        <b>{TICKET_TYPES[key][0]}</b><small>{TICKET_TYPES[key][2]}</small>
+                                    </button></li>
+                                ))}
+                            </ul>
+                        )}
+                    </div>
+                )}
+            </form>
+            {(reviewed || outdated) && (
+                <OrderReview {...{ stock, portfolio, draft, reviewed, outdated, placing, impact, previews, note, sellable }}
+                    waitingForPreview={Boolean(reviewed?.kind) && !previews && !preview.error}
+                    disabled={busy || Boolean(paused) || previewMoved} onConfirm={confirm} onReview={() => review(outdated)}
+                    onClose={() => { discard(); quantityInput.current?.focus({ preventScroll: true }); }} />
+            )}
+        </>
     );
 }

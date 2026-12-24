@@ -18,6 +18,26 @@ export const SAFE_ERROR_MESSAGES = {
     unexpectedResponse: 'Unable to complete your request. Please try again.',
 };
 
+// One message for each stable `code` in the backend's TradeRejectedException. The server's own
+// `message` and `detail` are never shown.
+export const REJECTION_MESSAGES = {
+    INSUFFICIENT_CASH: 'Not enough available cash. Cash held for pending orders cannot be used again.',
+    INSUFFICIENT_SHARES: 'Not enough available shares. Shares held for pending orders cannot be sold again.',
+    QUOTE_STALE: 'The simulated quote is out of date. Wait for the next update and try again.',
+    QUOTE_CHANGED: 'The price has changed since your review. Please review the updated amount before confirming.',
+    AMOUNT_LIMIT: 'This order is larger than the account limit.',
+    HOLDING_LIMIT: 'This order would take the holding above the account limit.',
+    CASH_LIMIT: 'This order would take your cash above the account limit.',
+    ORDER_NOT_PENDING: 'This order is no longer pending, so it cannot be changed.',
+    INVALID_EXIT_PRICES: 'The stop price must be below the current quote and the take-profit price above it.',
+    INVALID_PRICE_STEP: 'This stock’s price moves in fixed steps, and your price falls between two of them. Please adjust it.',
+    LINKED_ORDER: 'Both orders in an exit plan must keep the same quantity and expiry. Cancel the plan to change them.',
+};
+
+export function rejectionMessage(code) {
+    return Object.hasOwn(REJECTION_MESSAGES, code) ? REJECTION_MESSAGES[code] : null;
+}
+
 // Explicit allowlist of safe business validation strings emitted by TradeFlow backend handlers.
 // Unknown server messages are never surfaced directly to users.
 const TRUSTED_BUSINESS_MESSAGES = new Map([
@@ -45,6 +65,17 @@ const TRUSTED_BUSINESS_MESSAGES = new Map([
     ['Invalid order fields', 'Please check your order details.'],
     ['Quantity must be a whole number', 'Quantity must be a whole number'],
     ['Invalid quantity or target price', 'Invalid quantity or target price'],
+    ['Invalid order status', 'Selected order status is not valid.'],
+    ['Limit price must not be above the stop price', 'Limit price must not be above the stop price'],
+    [
+        'Trailing distance must be between 0.10 and 50.00 percent',
+        'Trailing distance must be between 0.10 and 50.00 percent',
+    ],
+    ['Expiry must be in the future and within 90 days', 'Expiry must be in the future and within 90 days'],
+    [
+        'The stop was already reached; only the limit price can change',
+        'The stop was already reached. Its price can no longer change.',
+    ],
     ['Invalid conditional order type', 'Invalid conditional order type'],
     ['Watchlist limit reached', 'Watchlist limit reached'],
     ['Alert details are required', 'Alert details are required'],
@@ -61,17 +92,18 @@ const TRUSTED_BUSINESS_MESSAGES = new Map([
     ['Invalid report', 'Selected report type is not valid.'],
     ['Invalid backtest range', 'Selected backtest timeframe is not valid.'],
     ['Invalid strategy or capital', 'Please choose a valid strategy and capital amount.'],
-    ['Too many samples; choose 1D', 'Too much history selected. Choose the 1D range.'],
+    ['Too many samples; choose 1D', 'There are too many recorded prices in this period to test. Choose the past 24 hours.'],
     ['Too many requests. Try again in a minute.', SAFE_ERROR_MESSAGES.rateLimited],
     ['JSON request too large', SAFE_ERROR_MESSAGES.payloadTooLarge],
 ]);
 
 export class ApiError extends Error {
-    constructor(message, status = 0, kind = 'error') {
+    constructor(message, status = 0, kind = 'error', code = null) {
         super(message);
         this.name = 'ApiError';
         this.status = status;
         this.kind = kind;
+        this.code = code;
     }
 }
 
@@ -86,7 +118,7 @@ export function isConnectivityFailure(error) {
         || error.status === 502 || error.status === 503 || error.status === 504;
 }
 
-export function classifyHttpError(status, rawMessage, path = '') {
+export function classifyHttpError(status, rawMessage, path = '', code = null) {
     if (status === 401) {
         return {
             kind: 'auth',
@@ -95,6 +127,8 @@ export function classifyHttpError(status, rawMessage, path = '') {
                 : SAFE_ERROR_MESSAGES.sessionExpired,
         };
     }
+    const rejection = status === 409 ? rejectionMessage(code) : null;
+    if (rejection) return { kind: 'conflict', message: rejection, code };
     if (typeof rawMessage === 'string') {
         const trusted = TRUSTED_BUSINESS_MESSAGES.get(rawMessage.trim());
         if (trusted) {
@@ -141,6 +175,8 @@ function deadline(setting, fallback) {
 
 const ordinary = deadline(import.meta.env?.VITE_API_TIMEOUT_MS, 10_000);
 const research = deadline(import.meta.env?.VITE_RESEARCH_TIMEOUT_MS, 30_000);
+// Checking a password is slow on purpose, and slower still on a small server that has only just started.
+const account = Math.max(ordinary, 30_000);
 
 export function resolveApiBase(configured = import.meta.env?.VITE_API_BASE_URL) {
     const trimmed = typeof configured === 'string' ? configured.trim().replace(/\/+$/, '') : '';
@@ -208,8 +244,10 @@ export async function request(path, {
         const data = await response.json().catch(() => null);
         controller.signal.throwIfAborted();
         if (!response.ok) {
-            const classified = classifyHttpError(response.status, data?.message, path);
-            const apiError = new ApiError(classified.message, response.status, classified.kind);
+            const classified = classifyHttpError(response.status, data?.message, path, data?.code);
+            const apiError = new ApiError(
+                classified.message, response.status, classified.kind, classified.code
+            );
             notifyConnectivity(path, apiError);
             throw apiError;
         }
@@ -241,8 +279,8 @@ export async function request(path, {
 export const api = {
     market: signal => request('/market/stocks', { signal }),
     status: signal => request('/status', { signal }),
-    register: body => request('/auth/register', { method: 'POST', body }),
-    login: body => request('/auth/login', { method: 'POST', body }),
+    register: body => request('/auth/register', { method: 'POST', body, timeout: account }),
+    login: body => request('/auth/login', { method: 'POST', body, timeout: account }),
     me: (token, signal) => request('/auth/me', { token, signal }),
     portfolio: (token, signal) => request('/portfolio', { token, signal }),
     history: (token, page = 0, signal) =>

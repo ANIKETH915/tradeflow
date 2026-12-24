@@ -1,11 +1,13 @@
 package com.tradeflow.analytics;
 
+import com.tradeflow.entity.PaperAccount;
+
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 
 public final class PortfolioMetrics {
     private static final BigDecimal HUNDRED = BigDecimal.valueOf(100);
-    private static final BigDecimal STARTING_CAPITAL = new BigDecimal("100000.00");
+    private static final BigDecimal STARTING_CAPITAL = PaperAccount.STARTING_CASH;
 
     private PortfolioMetrics() {
     }

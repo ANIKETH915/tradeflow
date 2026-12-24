@@ -5,14 +5,18 @@ const money = new Intl.NumberFormat('en-IN', {
 });
 export const inr = value =>
     value == null || !Number.isFinite(Number(value)) ? '—' : money.format(Number(value));
+/** Stands in for an amount while balances are hidden. */
+export const hidden = '₹••••••';
 export const signedMoney = value =>
     value == null || !Number.isFinite(Number(value))
         ? '—'
         : `${Number(value) > 0 ? '+' : ''}${inr(value)}`;
-export const pct = value =>
-    value == null || !Number.isFinite(Number(value))
-        ? '—'
-        : `${Number(value) > 0 ? '+' : ''}${Number(value).toFixed(2)}%`;
+export function pct(value) {
+    if (value == null || !Number.isFinite(Number(value))) return '—';
+    const text = Number(value).toFixed(2);
+    // A move too small to show is no move, not "-0.00%".
+    return `${Number(text) > 0 ? '+' : ''}${text === '-0.00' ? '0.00' : text}%`;
+}
 export const tone = value =>
     value == null ? '' : Number(value) > 0 ? 'positive' : Number(value) < 0 ? 'negative' : '';
 export const dateTime = value =>
@@ -21,6 +25,8 @@ export const dateTime = value =>
               new Date(value)
           )
         : '—';
+/** When an order that lasts for the day ends: the next 00:00 UTC, as the server counts days. */
+export const dayEnd = (now = Date.now()) => new Date((Math.floor(now / 86_400_000) + 1) * 86_400_000).toISOString();
 export function validateQuantity(value) {
     if (!/^\d+$/.test(String(value))) return false;
     const quantity = Number(value);

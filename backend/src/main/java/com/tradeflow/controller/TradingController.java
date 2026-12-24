@@ -1,5 +1,6 @@
 package com.tradeflow.controller;
 
+import com.tradeflow.analytics.PerformanceService;
 import com.tradeflow.dto.PortfolioResponse;
 import com.tradeflow.dto.TradeExecutionResponse;
 import com.tradeflow.dto.TradeHistoryResponse;
@@ -26,9 +27,11 @@ import java.util.UUID;
 @RequestMapping("/api/v1")
 public class TradingController {
     private final TradingService trading;
+    private final PerformanceService performance;
 
-    public TradingController(TradingService trading) {
+    public TradingController(TradingService trading, PerformanceService performance) {
         this.trading = trading;
+        this.performance = performance;
     }
 
     @PostMapping("/trades/buy")
@@ -58,11 +61,20 @@ public class TradingController {
                 .body(trading.portfolio(UUID.fromString(jwt.getSubject())));
     }
 
+    @GetMapping("/portfolio/performance")
+    public ResponseEntity<PerformanceService.Performance> performance(@AuthenticationPrincipal Jwt jwt,
+            @RequestParam(defaultValue = "30D") String range) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                .body(performance.performance(UUID.fromString(jwt.getSubject()), range));
+    }
+
     @GetMapping("/trades")
     public ResponseEntity<TradeHistoryResponse> history(@AuthenticationPrincipal Jwt jwt,
-            @RequestParam(defaultValue = "0") int page, @RequestParam(defaultValue = "20") int size) {
+            @RequestParam(defaultValue = "0") int page, @RequestParam(defaultValue = "20") int size,
+            @RequestParam(required = false) String symbol,
+            @RequestParam(required = false) PaperTrade.Side side) {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore())
-                .body(trading.history(UUID.fromString(jwt.getSubject()), page, size));
+                .body(trading.history(UUID.fromString(jwt.getSubject()), page, size, symbol, side));
     }
 
     private ResponseEntity<TradeExecutionResponse> execute(Jwt jwt, TradeRequest request,

@@ -1,14 +1,37 @@
-export const READINESS_RETRY_DELAY_MS = 5_000;
+export const READINESS_FIRST_DELAY_MS = 1_000;
+export const READINESS_LONGEST_DELAY_MS = 8_000;
+export const READINESS_RECHECK_DELAY_MS = 5_000;
 export const READINESS_REQUEST_TIMEOUT_MS = 12_000;
 export const READINESS_TOTAL_DEADLINE_MS = 180_000;
+export const READINESS_SLOW_AFTER_MS = 60_000;
 
 export const READINESS_MESSAGES = {
-    checking: 'Connecting...',
-    waking: 'Getting things ready. Please wait.',
+    checking: 'Connecting to the simulator…',
+    waking: 'Getting your trading workspace ready…',
+    database: 'The simulator is running. Waiting for its database…',
+    slow: 'This is taking a little longer than usual. Still connecting…',
     ready: 'Ready to use.',
-    timeout: 'This is taking longer than expected.',
-    unavailable: 'The service is temporarily unavailable. Please try again.',
+    offline: 'You’re offline. TradeFlow will connect when your internet is back.',
+    timeout: 'TradeFlow didn’t respond. Please try again in a moment.',
+    databaseDown: 'The simulator can’t reach its database right now. Please try again in a moment.',
 };
+
+/** Each wait is longer than the last, and slightly random so that waiting browsers don't all ask at once. */
+export function retryDelay(failures, random = Math.random) {
+    const wait = Math.min(READINESS_LONGEST_DELAY_MS, READINESS_FIRST_DELAY_MS * 1.6 ** Math.max(0, failures - 1));
+    return Math.round(wait * (0.75 + random() / 2));
+}
+
+/** True for the server's own "running, but without its database" answer. A host's error page is not one. */
+export function saysDatabaseDown(contentType, rawText) {
+    if (!contentType.toLowerCase().includes('application/json')) return false;
+    try {
+        const data = JSON.parse(rawText);
+        return data?.application === 'TradeFlow' && data.status === 'DOWN';
+    } catch {
+        return false;
+    }
+}
 
 function defaultNow() {
     return typeof globalThis.performance?.now === 'function'
@@ -63,11 +86,11 @@ export async function probeReadiness({ apiBase, fetchImpl = globalThis.fetch, si
         credentials: 'omit',
     });
     const contentType = response.headers?.get?.('content-type') ?? '';
-    if (response.status !== 200) {
-        return { ok: false, reason: 'unavailable' };
-    }
     const rawText = await response.text();
     signal?.throwIfAborted();
+    if (response.status === 503 && saysDatabaseDown(contentType, rawText)) {
+        return { ok: false, reason: 'database' };
+    }
     return parseReadinessResponse(response.status, contentType, rawText);
 }
 
@@ -81,7 +104,9 @@ export function createReadinessService({
     now = defaultNow,
     schedule = (fn, ms) => globalThis.setTimeout(fn, ms),
     cancel = (id) => globalThis.clearTimeout(id),
-    retryDelayMs = READINESS_RETRY_DELAY_MS,
+    random = Math.random,
+    online = () => globalThis.navigator?.onLine !== false,
+    recheckDelayMs = READINESS_RECHECK_DELAY_MS,
     requestTimeoutMs = READINESS_REQUEST_TIMEOUT_MS,
     totalDeadlineMs = READINESS_TOTAL_DEADLINE_MS,
 } = {}) {
@@ -95,6 +120,9 @@ export function createReadinessService({
     let inFlight = 0;
     let maxConcurrent = 0;
     let startedAt = 0;
+    let readyAt = -Infinity;
+    let recheckTimer;
+    let quickFailures = 0;
 
     let snapshot = Object.freeze({
         status: 'checking',
@@ -130,6 +158,10 @@ export function createReadinessService({
             cancel(retryTimer);
             retryTimer = undefined;
         }
+        if (recheckTimer !== undefined) {
+            cancel(recheckTimer);
+            recheckTimer = undefined;
+        }
     }
 
     function cancelActive(bump = true) {
@@ -148,9 +180,9 @@ export function createReadinessService({
         autoRecoveryBlocked = fromAutomatic || autoRecoveryBlocked;
         clearTimers();
         activeController = null;
-        const message = reason === 'timeout'
-            ? READINESS_MESSAGES.timeout
-            : READINESS_MESSAGES.unavailable;
+        const message = reason === 'offline' ? READINESS_MESSAGES.offline
+            : reason === 'database' ? READINESS_MESSAGES.databaseDown
+                : READINESS_MESSAGES.timeout;
         emit({
             status: 'unavailable',
             ready: false,
@@ -168,6 +200,7 @@ export function createReadinessService({
         disposed = false;
         startedAt = now();
         const deadline = startedAt + totalDeadlineMs;
+        let failures = 0;
 
         emit({
             status: initialStatus,
@@ -183,11 +216,11 @@ export function createReadinessService({
             if (disposed || opId !== operationId) {
                 return;
             }
-            const remaining = deadline - now();
-            if (remaining <= 0) {
-                finishUnavailable('timeout', fromAutomatic);
+            if (!online()) {
+                finishUnavailable('offline', fromAutomatic);
                 return;
             }
+            const remaining = Math.max(1, deadline - now());
 
             const timeoutMs = Math.min(requestTimeoutMs, remaining);
             const controller = new AbortController();
@@ -237,6 +270,7 @@ export function createReadinessService({
             if (outcome.ok) {
                 autoRecoveryBlocked = false;
                 clearTimers();
+                readyAt = now();
                 emit({
                     status: 'ready',
                     ready: true,
@@ -249,17 +283,21 @@ export function createReadinessService({
                 return;
             }
 
-            const remainingAfter = deadline - now();
-            if (remainingAfter <= 0 || remainingAfter <= retryDelayMs) {
-                finishUnavailable('timeout', fromAutomatic);
+            // A host that is waking the server may hold the request, so after a timeout ask again soon.
+            if (outcome.reason !== 'timeout') failures++;
+            const delay = retryDelay(outcome.reason === 'timeout' ? 1 : failures, random);
+            if (deadline - now() <= delay) {
+                finishUnavailable(outcome.reason === 'database' ? 'database' : 'timeout', fromAutomatic);
                 return;
             }
+            const elapsed = now() - startedAt;
 
             emit({
                 status: 'waking',
                 ready: false,
                 checking: true,
-                message: READINESS_MESSAGES.waking,
+                message: outcome.reason === 'database' ? READINESS_MESSAGES.database
+                    : elapsed >= READINESS_SLOW_AFTER_MS ? READINESS_MESSAGES.slow : READINESS_MESSAGES.waking,
                 reason: outcome.reason,
                 elapsedMs: Math.max(0, Math.round(now() - startedAt)),
                 autoRecoveryExhausted: false,
@@ -268,7 +306,7 @@ export function createReadinessService({
             retryTimer = schedule(() => {
                 retryTimer = undefined;
                 attempt();
-            }, retryDelayMs);
+            }, delay);
         }
 
         attempt();
@@ -290,12 +328,34 @@ export function createReadinessService({
         },
         retry() {
             autoRecoveryBlocked = false;
+            quickFailures = 0;
             disposed = false;
             runOperation('checking', { fromAutomatic: false });
+        },
+        /** The connection came back or the page is being looked at again, so a check that gave up starts over. */
+        resume() {
+            if (!disposed && snapshot.status === 'unavailable') {
+                autoRecoveryBlocked = false;
+                runOperation('checking', { fromAutomatic: true });
+            }
         },
         notifyConnectivityFailure() {
             if (disposed || snapshot.checking) {
                 return;
+            }
+            // The backend has just answered, so perhaps only that one request fails. Every check reloads
+            // the page and repeats the request, so the next one waits, and longer each time.
+            if (snapshot.ready && now() - readyAt < recheckDelayMs) {
+                recheckTimer ??= schedule(() => {
+                    recheckTimer = undefined;
+                    if (!disposed && snapshot.ready) {
+                        runOperation('waking', { fromAutomatic: true });
+                    }
+                }, recheckDelayMs * 2 ** Math.min(quickFailures++, 4));
+                return;
+            }
+            if (recheckTimer === undefined) {
+                quickFailures = 0;
             }
             if (snapshot.status === 'unavailable' && autoRecoveryBlocked) {
                 return;

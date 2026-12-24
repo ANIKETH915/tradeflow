@@ -1,0 +1,15 @@
+Landing page media
+
+Photos from Pexels, used under the Pexels License (https://www.pexels.com/license/).
+No photo shows a face. All were cropped and colour graded, and the hero is mirrored.
+Screens in the hero and intro photos show TradeFlow or sample charts.
+
+hero      Kampus Production      https://www.pexels.com/photo/photo-of-workspace-with-two-monitors-and-keyboard-on-table-8353774/
+intro     AlphaTradeZone         https://www.pexels.com/photo/a-person-using-computer-5833750/
+discover  George Morina          https://www.pexels.com/photo/a-trader-monitoring-data-online-4911384/
+results   AlphaTradeZone         https://www.pexels.com/photo/writing-analysis-on-a-white-paper-5834238/
+
+tradeflow-tour.mp4 and its still image were recorded from TradeFlow itself with an isolated demo account and simulated prices.
+
+Company marks on the page come from Simple Icons (CC0). The trademarks belong to their owners.
+The IBM Plex Sans font is under the SIL Open Font License; see fonts/ibm-plex-sans-OFL.txt.

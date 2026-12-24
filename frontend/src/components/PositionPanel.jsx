@@ -1,84 +1,28 @@
-import { ArrowUpRight, Briefcase } from 'lucide-react';
+import Explain from './Explain.jsx';
+import { inr, pct, signedMoney, tone } from '../utils/format.js';
 
-import { inr, signedMoney, tone } from '../utils/format.js';
-
-export default function PositionPanel({ stock, portfolio, onNavigateConditional }) {
-    if (!stock || !Array.isArray(portfolio?.holdings)) {
-        return null;
-    }
-
-    const holding = portfolio.holdings.find((item) => item.symbol === stock.symbol);
-    const pnl = holding ? Number(holding.unrealizedPnl) : 0;
-    const pnlTrend = pnl > 0 ? 'Gain' : pnl < 0 ? 'Loss' : 'Even';
-
+/** The selected stock's position. Its buttons only prepare an order; the trader still reviews it. */
+export default function PositionPanel({ stock, holding, disabled, onSell, onClosePosition }) {
+    const free = holding?.availableQuantity ?? 0;
     return (
-        <section
-            className="panel min-w-0 overflow-hidden rounded-lg border border-rule bg-panel min-[1180px]:rounded-none min-[1180px]:border-0"
-            aria-labelledby="position-panel-heading"
-        >
-            <div className="flex items-center justify-between gap-2 border-b border-rule px-3.5 py-2.5">
-                <div className="flex min-w-0 items-center gap-2">
-                    <Briefcase size={14} className="shrink-0 text-action" aria-hidden="true" />
-                    <h2 id="position-panel-heading" className="truncate text-xs font-semibold uppercase tracking-wider text-ink">
-                        Your {stock.symbol} position
-                    </h2>
-                </div>
-                {holding && (
-                    <span className="shrink-0 rounded border border-rule bg-raised px-2 py-0.5 text-[11px] font-medium text-secondary">
-                        Open
-                    </span>
-                )}
-            </div>
-
-            {holding ? (
-                <div className="grid grid-cols-2 gap-px bg-rule text-xs">
-                    <div className="bg-panel px-3.5 py-2">
-                        <span className="block text-[11px] text-secondary">Shares owned</span>
-                        <strong className="mt-0.5 block text-sm font-semibold tabular-nums text-ink">
-                            {holding.quantity}
-                        </strong>
+        <section className="mk-card mk-position" aria-labelledby="mk-position">
+            <h2 id="mk-position">Your position <span>{stock.symbol}</span></h2>
+            {!holding ? <p className="mk-hint">You don’t own any {stock.companyName} shares yet. Your shares, cost and result will show here after you buy.</p> : (
+                <>
+                    <dl>
+                        <div><dt>Shares owned</dt><dd>{holding.quantity.toLocaleString('en-IN')}{holding.reservedQuantity > 0 && <small>{free.toLocaleString('en-IN')} available</small>}</dd></div>
+                        <div><dt>Average cost</dt><dd>{inr(holding.averagePrice)}</dd></div>
+                        <div><dt>Market value</dt><dd>{inr(holding.marketValue)}</dd></div>
+                        <div><dt>Unrealized P&amp;L<Explain term="unrealized" /></dt>
+                            <dd className={tone(holding.unrealizedPnl)}>{signedMoney(holding.unrealizedPnl)}<small>{pct(holding.costBasis > 0 ? holding.unrealizedPnl / holding.costBasis * 100 : null)}</small></dd></div>
+                    </dl>
+                    <div className="mk-choices">
+                        {holding.quantity > 1 && <button type="button" className="ov-button" disabled={disabled || free < 1} onClick={onSell}>Sell some</button>}
+                        <button type="button" className="ov-button" disabled={disabled || free < 1} onClick={onClosePosition}>{free < holding.quantity && free > 0 ? 'Sell available' : 'Close position'}</button>
                     </div>
-                    <div className="bg-panel px-3.5 py-2">
-                        <span className="block text-[11px] text-secondary">Avg. buy price</span>
-                        <strong className="mt-0.5 block text-sm font-semibold tabular-nums text-ink">
-                            {inr(holding.averagePrice)}
-                        </strong>
-                    </div>
-                    <div className="bg-panel px-3.5 py-2">
-                        <span className="block text-[11px] text-secondary">Holding value</span>
-                        <strong className="mt-0.5 block text-sm font-semibold tabular-nums text-ink">
-                            {inr(holding.marketValue)}
-                        </strong>
-                    </div>
-                    <div className="bg-panel px-3.5 py-2">
-                        <span className="block text-[11px] text-secondary">
-                            Unrealized P&amp;L ({pnlTrend})
-                        </span>
-                        <strong className={`mt-0.5 block text-sm font-semibold tabular-nums ${tone(holding.unrealizedPnl)}`}>
-                            {signedMoney(holding.unrealizedPnl)}
-                        </strong>
-                    </div>
-                </div>
-            ) : (
-                <div className="px-3.5 py-2.5 text-xs leading-relaxed text-secondary">
-                    <strong className="block font-medium text-ink">
-                        No open position in {stock.symbol}
-                    </strong>
-                    <p className="mt-1">
-                        Place a buy order to track shares owned, average cost, and unrealized P&amp;L here.
-                    </p>
-                </div>
+                    {free < 1 && <p className="mk-hint">All of these shares are held for waiting orders. Cancel an order to sell them.</p>}
+                </>
             )}
-
-            <div className="border-t border-rule px-3.5 py-2">
-                <button
-                    type="button"
-                    className="inline-flex items-center gap-1.5 text-xs font-medium text-action hover:underline"
-                    onClick={onNavigateConditional}
-                >
-                    Limit &amp; stop-loss orders <ArrowUpRight size={14} aria-hidden="true" />
-                </button>
-            </div>
         </section>
     );
 }

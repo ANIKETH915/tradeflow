@@ -101,13 +101,16 @@ async function waitForFrontendReady(child, port, exitState) {
                 + 'Review the [frontend] log output above for details.'
             );
         }
-        try {
-            const res = await fetch(url, { signal: AbortSignal.timeout(1500) });
-            if (res.ok) {
-                return;
+        // Vite binds one address of "localhost", which can differ from the one fetch picks.
+        for (const host of ['localhost', '127.0.0.1', '[::1]']) {
+            try {
+                const res = await fetch(`http://${host}:${port}/`, { signal: AbortSignal.timeout(1500) });
+                if (res.ok) {
+                    return;
+                }
+            } catch {
+                // Vite is still binding, or uses another of these addresses.
             }
-        } catch {
-            // Vite is still binding.
         }
         await new Promise((resolve) => setTimeout(resolve, 250));
     }

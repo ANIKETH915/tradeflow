@@ -13,6 +13,7 @@ import org.springframework.http.HttpStatusCode;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.jdbc.CannotGetJdbcConnectionException;
+import org.springframework.transaction.CannotCreateTransactionException;
 import org.springframework.web.HttpMediaTypeNotSupportedException;
 import org.springframework.web.HttpRequestMethodNotSupportedException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
@@ -65,16 +66,20 @@ public class AuthErrorHandler {
 
     @ExceptionHandler({
             CannotGetJdbcConnectionException.class,
+            CannotCreateTransactionException.class,
             DataAccessResourceFailureException.class,
             TransientDataAccessException.class
     })
-    public ResponseEntity<Map<String, String>> serviceUnavailable(RuntimeException ex) {
+    public ResponseEntity<Map<String, String>> serviceUnavailable(Exception ex) {
         LOG.warn("Authentication request hit temporary data access failure: {}", ex.getClass().getSimpleName());
         return error(HttpStatus.SERVICE_UNAVAILABLE, "Service temporarily unavailable");
     }
 
     @ExceptionHandler(Exception.class)
     public ResponseEntity<Map<String, String>> unexpected(Exception ex) {
+        if (DatabaseOutage.causedBy(ex)) {
+            return serviceUnavailable(ex);
+        }
         LOG.error("Unhandled authentication error: {}", ex.getClass().getSimpleName());
         return error(HttpStatus.INTERNAL_SERVER_ERROR, "Internal server error");
     }

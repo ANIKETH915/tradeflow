@@ -1,230 +1,134 @@
-import {
-    ArrowDownRight,
-    ArrowUpRight,
-    ChevronLeft,
-    ChevronRight,
-    History,
-    RefreshCw,
-} from 'lucide-react';
-import ScrollableTable from './ScrollableTable.jsx';
-import { dateTime, inr, signedMoney, tone } from '../utils/format.js';
-import { Loading } from './Feedback.jsx';
+import { useMemo, useRef, useState } from 'react';
+import { CalendarDays, ChevronDown, ReceiptText } from 'lucide-react';
 
-export default function TradeHistory({
-    history,
-    stocks = [],
-    onPage,
-    onRefresh,
-    busy,
-}) {
-    const companyBySymbol = new Map(
-        stocks.map((stock) => [stock.symbol, stock.companyName])
-    );
+import { Modal } from './Explain.jsx';
+import { Notice } from './Feedback.jsx';
+import ActivitySummary from './journal/ActivitySummary.jsx';
+import Receipt from './journal/Receipt.jsx';
+import Timeline, { dayName, PAGE, Pager } from './journal/Timeline.jsx';
+import TradeCalendar from './journal/TradeCalendar.jsx';
+import TradeFilters from './journal/TradeFilters.jsx';
+import { ExportMenu, PageHead, useNote } from './PageParts.jsx';
+import { useJournal, useOrigins } from '../hooks/useJournal.js';
+import useMedia from '../hooks/useMedia.js';
+import { downloadAnalytics, saveFile } from '../services/portfolioAnalyticsApi.js';
+import { activityOf, bySymbol, filterTrades, isNarrowed, journalCsv, NO_FILTERS, summarize } from '../utils/journal.js';
 
-    const totalElements = history?.totalElements ?? 0;
-    const totalPages = history?.totalPages ?? 0;
-    const rawPage = history?.page ?? 0;
-    const currentPage = totalPages ? Math.min(Math.max(rawPage + 1, 1), totalPages) : 0;
+/** The server's own export stops at this many trades. */
+const SERVER_EXPORT = 1000;
+const number = value => value.toLocaleString('en-IN');
+
+export default function TradeHistory({ token, history, portfolio, stocks, backendReady, onSelect, onTrade, onNavigate, onLogout, tools }) {
+    const [toast, notify] = useNote();
+    const [filters, setFilters] = useState(NO_FILTERS);
+    const [page, setPage] = useState(0);
+    const [picked, setPicked] = useState(null);
+    const [sheet, setSheet] = useState(false);
+    const [calendar, setCalendar] = useState(false);
+    const [exporting, setExporting] = useState(false);
+    const beside = useMedia('(min-width: 1021px)');
+    const phone = useMedia('(max-width: 899px)');
+    const list = useRef(null);
+    const journal = useJournal({ token, total: history?.totalElements, backendReady, onLogout });
+    const originOf = useOrigins({ token, total: history?.totalElements, backendReady });
+    const { trades, total, busy, error, complete } = journal;
+
+    const names = useMemo(() => new Map(stocks.map(stock => [stock.symbol, stock.companyName])), [stocks]);
+    const nameOf = symbol => names.get(symbol) ?? symbol;
+    const activity = useMemo(() => activityOf(trades), [trades]);
+    const symbols = useMemo(() => bySymbol(trades).map(item => item.symbol).sort(), [trades]);
+    const shown = useMemo(() => filterTrades(trades, filters, symbol => names.get(symbol) ?? symbol), [trades, filters, names]);
+    const summary = useMemo(() => summarize(shown), [shown]);
+    // Leave the stock choice out here, so the other stocks stay available to pick.
+    const perStock = useMemo(() => bySymbol(filterTrades(trades, { ...filters, symbol: '' }, symbol => names.get(symbol) ?? symbol)), [trades, filters, names]);
+
+    const pages = Math.max(1, Math.ceil(shown.length / PAGE));
+    const current = Math.min(page, pages - 1);
+    const visible = shown.slice(current * PAGE, (current + 1) * PAGE);
+    const trade = shown.find(item => item.id === picked) ?? (beside ? visible[0] : null);
+    const narrowed = isNarrowed(filters);
+    const day = filters.from && filters.from === filters.to ? filters.from : '';
+    const partial = complete || total === null ? '' : `These figures cover the latest ${number(trades.length)} of ${number(total)} trades.`;
+    const everything = !narrowed && complete;
+
+    function change(next) {
+        setFilters(old => ({ ...old, ...next }));
+        setPage(0);
+    }
+    function turn(next) {
+        setPage(next);
+        setPicked(null);
+        list.current?.scrollIntoView({ block: 'start' });
+    }
+    function open(id) {
+        setPicked(id);
+        if (!beside) setSheet(true);
+    }
+    async function exportTrades(kind) {
+        if (exporting) return;
+        if (kind === 'shown' || (complete && total > SERVER_EXPORT)) {
+            const rows = kind === 'shown' ? shown : trades;
+            saveFile(new Blob([journalCsv(rows)], { type: 'text/csv;charset=utf-8' }), kind === 'shown' ? 'tradeflow-trades-filtered.csv' : 'tradeflow-trades.csv');
+            notify(`${number(rows.length)} ${rows.length === 1 ? 'trade' : 'trades'} exported.`);
+            return;
+        }
+        setExporting(true);
+        try {
+            const { truncated } = await downloadAnalytics(token, 'trades', '30D');
+            notify(truncated ? 'Only the latest 1,000 trades were exported.' : 'All your trades were exported.');
+        } catch (failure) {
+            if (failure.status === 401) onLogout('Your session expired. Please sign in again.');
+            else notify(failure.message, true);
+        } finally {
+            setExporting(false);
+        }
+    }
+    const receipt = trade && <Receipt {...{ trade, nameOf }} origin={originOf(trade)} onView={onSelect} onTrade={onTrade} onPortfolio={() => onNavigate('portfolio')} />;
+    const calendarView = <TradeCalendar activity={activity} selected={day} onSelect={value => change({ from: value, to: value })} note={partial && 'Older trades that are not loaded have no marks.'} />;
 
     return (
-        <div className="flex min-w-0 flex-col gap-5">
-            {/* Compact Header + Toolbar */}
-            <div className="flex flex-wrap items-end justify-between gap-3">
-                <div>
-                    <h1 className="text-xl font-semibold tracking-tight text-ink sm:text-2xl">
-                        Order History
-                    </h1>
-                    <p className="mt-0.5 text-xs text-secondary sm:text-sm">
-                        Executed simulated buy and sell transactions, newest first.
-                    </p>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2">
-                    <span className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-rule bg-panel px-3 py-1.5 font-mono text-xs tabular-nums text-secondary">
-                        <strong className="font-semibold text-ink">
-                            {totalElements.toLocaleString('en-IN')}
-                        </strong>
-                        <span>{totalElements === 1 ? 'order' : 'orders'}</span>
-                    </span>
-
-                    {onRefresh && (
-                        <button
-                            type="button"
-                            disabled={busy}
-                            onClick={onRefresh}
-                            className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-rule bg-panel px-3 py-1.5 text-xs font-medium text-ink transition-colors hover:bg-raised disabled:opacity-50"
-                        >
-                            <RefreshCw
-                                size={14}
-                                className={busy ? 'spin' : ''}
-                                aria-hidden="true"
-                            />
-                            <span>Refresh</span>
-                        </button>
-                    )}
-                </div>
-            </div>
-
-            {/* Transaction Table Panel */}
-            <section className="panel min-w-0 overflow-hidden rounded-xl border border-rule bg-panel">
-                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-rule px-5 py-3.5">
-                    <div className="flex items-center gap-2">
-                        <History size={15} className="text-action" aria-hidden="true" />
-                        <h2 className="text-sm font-semibold tracking-tight text-ink">
-                            Executed orders
-                        </h2>
+        <div className="mk pg jn">
+            <PageHead title="Order History" text="Review every trade and understand your results." tools={tools}>
+                {total > 0 && <>
+                    <span className="jn-executed">{number(total)} executed</span>
+                    <ExportMenu label="Export journal" disabled={exporting || !backendReady || busy} onExport={exportTrades} files={[
+                        ['all', 'Entire journal', complete || total <= SERVER_EXPORT ? `All ${number(total)} trades` : 'The latest 1,000 trades'],
+                        ...(narrowed ? [['shown', 'Current filters', `${number(shown.length)} matching ${shown.length === 1 ? 'trade' : 'trades'}`]] : []),
+                    ]} />
+                </>}
+            </PageHead>
+            {error && <Notice error>{error}{trades.length > 0 && ' Showing the trades already loaded.'} <button type="button" className="ov-link" onClick={journal.retry}>Try again</button></Notice>}
+            {total === null ? !error && <><div className="ov-bone pg-bone-head" role="status" aria-label="Loading your trades" /><div className="ov-bone pg-bone-tall" /></> : !total ? (
+                <section className="mk-card pg-card pg-first">
+                    <h2>No trades yet</h2><p>Every order you complete is recorded here with its price, time and result.</p>
+                    <ol><li>Choose a stock in Market &amp; Trade</li><li>Review the order and confirm it</li><li>Come back to see the receipt</li></ol>
+                    <button type="button" className="ov-button ov-primary" onClick={() => onNavigate('market')}>Explore stocks</button>
+                </section>
+            ) : (
+                <>
+                    <div className="jn-top">
+                        {phone ? (
+                            <div className="jn-fold"><button type="button" className="ov-button" aria-expanded={calendar} onClick={() => setCalendar(!calendar)}><CalendarDays aria-hidden="true" />{day ? dayName(day) : 'Calendar'}<ChevronDown aria-hidden="true" /></button>{calendar && calendarView}</div>
+                        ) : calendarView}
+                        <ActivitySummary {...{ summary, stocks: perStock, nameOf, symbol: filters.symbol }} onSymbol={symbol => change({ symbol })} realized={everything ? portfolio.realizedPnl : summary.realized}
+                            scope={day ? dayName(day) : narrowed ? 'Matching trades' : complete ? 'All trades' : 'Latest trades'} note={partial} />
                     </div>
-                    <span className="font-mono text-[10px] uppercase tracking-wider text-secondary">
-                        Simulated INR · Newest first
-                    </span>
-                </div>
-
-                {!history ? (
-                    busy ? (
-                        <Loading label="Loading orders…" />
-                    ) : (
-                        <div className="px-5 py-8 text-center text-xs text-secondary">
-                            Order history unavailable. Use Refresh to try again.
-                        </div>
-                    )
-                ) : history.items.length || totalElements > 0 ? (
-                    <>
-                        {history.items.length ? (
-                            <ScrollableTable label="Executed orders">
-                                <table className="w-full border-collapse text-sm tabular-nums">
-                                    <thead>
-                                        <tr>
-                                            <th scope="col" className="pl-4 sm:pl-5">Instrument</th>
-                                            <th scope="col">Side</th>
-                                            <th scope="col" className="right">Qty</th>
-                                            <th scope="col" className="right">Execution price</th>
-                                            <th scope="col" className="right">Total value</th>
-                                            <th scope="col" className="right">Realized P&amp;L</th>
-                                            <th scope="col" className="pr-4 sm:pr-5">Date &amp; time</th>
-                                        </tr>
-                                    </thead>
-                                <tbody>
-                                    {history.items.map((trade) => {
-                                        const isBuy = trade.side === 'BUY';
-                                        const companyName = companyBySymbol.get(trade.symbol);
-                                        return (
-                                            <tr
-                                                key={trade.id}
-                                                className="transition-colors hover:bg-raised/50"
-                                            >
-                                                <td className="pl-4 sm:pl-5">
-                                                    <div className="flex items-center gap-2.5">
-                                                        <span
-                                                            className="grid h-8 w-8 shrink-0 place-items-center rounded-md bg-raised text-[11px] font-semibold text-action"
-                                                            aria-hidden="true"
-                                                        >
-                                                            {trade.symbol.slice(0, 2)}
-                                                        </span>
-                                                        <span className="min-w-0">
-                                                            <strong className="block text-sm font-semibold text-ink">
-                                                                {trade.symbol}
-                                                            </strong>
-                                                            {companyName && (
-                                                                <small className="block truncate text-xs text-secondary">
-                                                                    {companyName}
-                                                                </small>
-                                                            )}
-                                                        </span>
-                                                    </div>
-                                                </td>
-                                                <td>
-                                                    <span
-                                                        className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 font-mono text-[11px] font-semibold uppercase tracking-wider ${
-                                                            isBuy
-                                                                ? 'border-gain/35 bg-gain/12 text-gain'
-                                                                : 'border-loss/35 bg-loss/12 text-loss'
-                                                        }`}
-                                                    >
-                                                        {isBuy ? (
-                                                            <ArrowUpRight size={12} aria-hidden="true" />
-                                                        ) : (
-                                                            <ArrowDownRight size={12} aria-hidden="true" />
-                                                        )}
-                                                        {trade.side}
-                                                    </span>
-                                                </td>
-                                                <td className="right number font-medium text-ink">
-                                                    {Number(trade.quantity).toLocaleString('en-IN')}
-                                                </td>
-                                                <td className="right number text-secondary">
-                                                    {inr(trade.unitPrice)}
-                                                </td>
-                                                <td className="right number font-semibold text-ink">
-                                                    {inr(trade.totalAmount)}
-                                                </td>
-                                                <td
-                                                    className={`right number font-semibold ${
-                                                        isBuy ? 'text-secondary' : tone(trade.realizedPnl)
-                                                    }`}
-                                                >
-                                                    {trade.side === 'SELL'
-                                                        ? signedMoney(trade.realizedPnl)
-                                                        : '—'}
-                                                </td>
-                                                <td className="nowrap pr-4 text-xs text-secondary sm:pr-5">
-                                                    {dateTime(trade.executedAt)}
-                                                </td>
-                                            </tr>
-                                        );
-                                    })}
-                                    </tbody>
-                                </table>
-                            </ScrollableTable>
-                        ) : (
-                            <div className="px-5 py-8 text-center text-xs text-secondary">
-                                No executed orders on this page. Use Previous to return to earlier records.
-                            </div>
-                        )}
-
-                        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-rule bg-canvas/45 px-5 py-3 text-xs tabular-nums">
-                            <span className="text-secondary">
-                                Showing page <strong className="text-ink">{currentPage}</strong> of{' '}
-                                <strong className="text-ink">{totalPages}</strong> ·{' '}
-                                {totalElements.toLocaleString('en-IN')} executed{' '}
-                                {totalElements === 1 ? 'order' : 'orders'}
-                            </span>
-                            <div className="inline-flex items-center gap-2">
-                                <button
-                                    type="button"
-                                    className="inline-flex min-h-9 items-center gap-1 rounded-lg border border-rule bg-panel px-3 py-1.5 text-xs font-medium text-ink transition-colors hover:bg-raised disabled:opacity-45"
-                                    disabled={busy || rawPage <= 0}
-                                    onClick={() => onPage(Math.max(0, rawPage - 1))}
-                                >
-                                    <ChevronLeft size={15} aria-hidden="true" />
-                                    <span>Previous</span>
-                                </button>
-                                <button
-                                    type="button"
-                                    className="inline-flex min-h-9 items-center gap-1 rounded-lg border border-rule bg-panel px-3 py-1.5 text-xs font-medium text-ink transition-colors hover:bg-raised disabled:opacity-45"
-                                    disabled={busy || rawPage + 1 >= totalPages}
-                                    onClick={() => onPage(rawPage + 1)}
-                                >
-                                    <span>Next</span>
-                                    <ChevronRight size={15} aria-hidden="true" />
-                                </button>
-                            </div>
-                        </div>
-                    </>
-                ) : (
-                    <div className="flex flex-col items-center justify-center px-6 py-12 text-center">
-                        <span className="mb-3 grid h-11 w-11 place-items-center rounded-xl border border-rule bg-raised text-action">
-                            <History size={20} aria-hidden="true" />
-                        </span>
-                        <strong className="text-sm font-semibold text-ink">
-                            No executed orders yet
-                        </strong>
-                        <p className="mt-1 max-w-sm text-xs leading-relaxed text-secondary">
-                            Your completed simulated buy and sell trades will appear here with
-                            execution prices, totals, and realized P&amp;L.
-                        </p>
+                    <TradeFilters {...{ filters, symbols, nameOf, count: shown.length }} onChange={change} />
+                    <div className="jn-main" ref={list}>
+                        <section className="mk-card pg-card jn-list" aria-labelledby="jn-list" aria-busy={busy}>
+                            <header className="mk-panel-title"><h2 id="jn-list">{day ? dayName(day) : 'Trades'}</h2>
+                                {day ? <button type="button" className="ov-link" onClick={() => change({ from: '', to: '' })}>Show all dates</button> : busy && !complete && <span className="mk-hint" role="status">Loading older trades: {number(trades.length)} of {number(total)}</span>}</header>
+                            {shown.length ? <><Timeline trades={visible} all={shown} selected={trade?.id} onSelect={open} nameOf={nameOf} /><Pager page={current} pages={pages} count={shown.length} onPage={turn} /></> : (
+                                <div className="pg-blank"><ReceiptText aria-hidden="true" /><p>{day && !activity.has(day) ? 'No trades were executed on this date.' : 'No trades match these filters.'}</p><button type="button" className="ov-button" onClick={() => change(NO_FILTERS)}>Show all trades</button></div>
+                            )}
+                            {!complete && !busy && !error && <div className="jn-older"><span>{number(total - trades.length)} older trades are not loaded or searched.</span><button type="button" className="ov-button" onClick={journal.loadOlder}>Load older trades</button></div>}
+                        </section>
+                        {beside && <aside className="mk-card pg-card" aria-label="Trade receipt"><h2>Receipt</h2>{receipt || <p className="mk-hint">Choose a trade to see its details.</p>}</aside>}
                     </div>
-                )}
-            </section>
+                </>
+            )}
+            {!beside && sheet && trade && <Modal title="Receipt" className="pg-sheet" onClose={() => setSheet(false)}>{receipt}</Modal>}
+            {toast}
         </div>
     );
 }

@@ -1,39 +1,81 @@
-import { useState } from 'react';
-import {
-    ArrowLeft,
-    ArrowRight,
-    Eye,
-    EyeOff,
-    LoaderCircle,
-    Moon,
-    Sun,
-} from 'lucide-react';
-import Brand from '../components/Brand.jsx';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { ArrowLeft, ArrowRight, Check, Eye, EyeOff, LoaderCircle, Moon, Sun } from 'lucide-react';
 import BackendConnection from '../components/BackendConnection.jsx';
 import AuthVisualPanel from '../components/AuthVisualPanel.jsx';
 import { Notice } from '../components/Feedback.jsx';
+import { Wordmark } from '../components/landing/parts.jsx';
 import { useBackendReadiness } from '../context/BackendReadinessContext.jsx';
 import { api } from '../services/api.js';
+import '../styles/exchange.css';
 
 const encoder = new TextEncoder();
+const MIN_LENGTH = 12;
+const MAX_BYTES = 72;
+
+/** A labelled input with its error message underneath. */
+function Field({ id, label, error, hint, children, ...input }) {
+    const describedBy = [hint && `${id}-hint`, error && `${id}-error`].filter(Boolean).join(' ');
+    return (
+        <div className="au-field">
+            <label htmlFor={id}>{label}</label>
+            <div className="au-input" data-invalid={Boolean(error)}>
+                <input id={id} required aria-invalid={Boolean(error)} aria-describedby={describedBy || undefined} {...input} />
+                {children}
+            </div>
+            {error && <p id={`${id}-error`} role="alert" className="au-error">{error}</p>}
+            {hint && <div id={`${id}-hint`}>{hint}</div>}
+        </div>
+    );
+}
+
+/** Shows how close a new password is to the length rule, and to the storage limit once that matters. */
+function PasswordRule({ length, bytes, blank }) {
+    const tooLong = bytes > MAX_BYTES;
+    const met = length >= MIN_LENGTH && !blank && !tooLong;
+    let text = 'At least 12 characters';
+    if (tooLong) text = `Too long: ${bytes} of ${MAX_BYTES} bytes`;
+    else if (met && bytes > MAX_BYTES - 12) text = `${bytes} of ${MAX_BYTES} bytes used`;
+    return (
+        <div className="au-rule" data-state={tooLong ? 'over' : met ? 'met' : 'short'}>
+            <span>{text}{met && <Check size="1em" role="img" aria-label="Requirement met" />}</span>
+            <span className="au-meter" aria-hidden="true">
+                {[3, 6, 9, 12].map(step => <i key={step} data-on={length >= step} />)}
+            </span>
+        </div>
+    );
+}
 
 export default function AuthPage({ mode, sessionNotice = '', onMode, onBack, onLogin, theme, toggleTheme }) {
-    const { ready: backendReady } = useBackendReadiness();
+    const { ready: backendReady, status } = useBackendReadiness();
     const register = mode === 'register';
     const isLight = theme === 'light';
     const [name, setName] = useState('');
     const [email, setEmail] = useState('');
     const [password, setPassword] = useState('');
     const [visible, setVisible] = useState(false);
-    const [busy, setBusy] = useState(false);
+    const [sending, setSending] = useState(false);
+    // A sign-in pressed while the server is still starting is sent as soon as it answers.
+    const [waiting, setWaiting] = useState(false);
+    const busy = sending || waiting;
     const [error, setError] = useState('');
     const [message, setMessage] = useState('');
     const [fieldErrors, setFieldErrors] = useState({});
 
+    const canSubmit = backendReady || (!register && status !== 'unavailable');
     const passwordBytes = encoder.encode(password).length;
-    const artSrc = `${import.meta.env.BASE_URL}media/${
-        isLight ? 'auth-art-light.jpg' : 'auth-art-dark.jpg'
-    }`;
+    useLayoutEffect(() => {
+        window.scrollTo(0, 0);
+    }, [mode]);
+
+    const send = useRef(null);
+    useEffect(() => { send.current = sendForm; });
+    useEffect(() => {
+        if (!waiting) return;
+        if (backendReady) {
+            setWaiting(false);
+            send.current();
+        } else if (status === 'unavailable') setWaiting(false);
+    }, [waiting, backendReady, status]);
 
     function switchMode(next) {
         setPassword('');
@@ -54,9 +96,9 @@ export default function AuthPage({ mode, sessionNotice = '', onMode, onBack, onL
         }
     }
 
-    async function submit(event) {
+    function submit(event) {
         event.preventDefault();
-        if (busy || !backendReady) return;
+        if (busy || !canSubmit) return;
         setError('');
         setMessage('');
 
@@ -74,19 +116,25 @@ export default function AuthPage({ mode, sessionNotice = '', onMode, onBack, onL
             nextErrors.password = 'Please enter your password.';
         } else if (!password.trim()) {
             nextErrors.password = 'Password cannot consist only of spaces.';
-        } else if (register && password.length < 12) {
+        } else if (register && password.length < MIN_LENGTH) {
             nextErrors.password = 'Password must be at least 12 characters.';
-        } else if (passwordBytes > 72) {
+        } else if (passwordBytes > MAX_BYTES) {
             nextErrors.password = 'Password must be at most 72 UTF-8 bytes.';
         }
 
         if (Object.keys(nextErrors).length > 0) {
             setFieldErrors(nextErrors);
+            event.currentTarget.elements[Object.keys(nextErrors)[0]].focus();
             return;
         }
 
         setFieldErrors({});
-        setBusy(true);
+        if (backendReady) sendForm();
+        else setWaiting(true);
+    }
+
+    async function sendForm() {
+        setSending(true);
         try {
             if (register) {
                 await api.register({
@@ -94,342 +142,114 @@ export default function AuthPage({ mode, sessionNotice = '', onMode, onBack, onL
                     email: email.trim(),
                     password,
                 });
-                switchMode('login');
-                setMessage('Account created. Sign in with your email and password.');
+                try {
+                    onLogin(await api.login({ email: email.trim(), password }));
+                } catch {
+                    // The account may be saved even so, and the reply never says whether an email is already in use.
+                    switchMode('login');
+                    setMessage('Now sign in with your email address and password.');
+                }
             } else {
-                const session = await api.login({ email: email.trim(), password });
-                setPassword('');
-                onLogin(session);
+                onLogin(await api.login({ email: email.trim(), password }));
             }
         } catch (err) {
             setError(err.message);
         } finally {
-            setBusy(false);
+            setSending(false);
         }
     }
 
-    const inputSurface =
-        'w-full min-h-11 rounded-lg border bg-panel px-3.5 py-2.5 text-sm text-ink shadow-[0_1px_2px_rgba(0,0,0,0.04)] placeholder:text-secondary/65 transition-colors hover:border-secondary/50 focus:outline-none focus:ring-2';
+    const field = (key, setValue) => ({
+        name: key,
+        error: fieldErrors[key],
+        disabled: busy,
+        onChange: (event) => {
+            setValue(event.target.value);
+            clearFieldError(key);
+        },
+    });
 
     return (
-        <main className="grid min-h-dvh w-full grid-cols-1 bg-canvas p-3 text-ink antialiased sm:p-4 lg:grid-cols-[minmax(0,52fr)_minmax(0,48fr)] lg:gap-4 lg:p-4 xl:p-5">
-            <AuthVisualPanel register={register} theme={theme} />
+        <div className="au" data-look={theme} data-mode={register ? 'register' : 'login'}>
+            <header className="au-bar">
+                <button type="button" className="au-home" disabled={busy} onClick={onBack} aria-label="TradeFlow home">
+                    <Wordmark />
+                </button>
+                <button type="button" className="au-back" disabled={busy} onClick={onBack}>
+                    <ArrowLeft size="1.125rem" aria-hidden="true" />
+                    <span>Back to home</span>
+                </button>
+                <button type="button" className="au-theme" onClick={toggleTheme}
+                    aria-label={isLight ? 'Switch to dark theme' : 'Switch to light theme'}>
+                    {isLight ? <Moon key="moon" size="1.1875rem" /> : <Sun key="sun" size="1.1875rem" />}
+                </button>
+            </header>
 
-            <section className="flex min-w-0 flex-col justify-between px-2 py-1 sm:px-6 sm:py-3 lg:px-10 xl:px-14">
-                {/* Mobile subtle decorative branding strip (prioritizes form immediately below) */}
-                <div
-                    className={`relative mb-5 overflow-hidden rounded-xl border p-3.5 lg:hidden ${
-                        isLight ? 'border-rule bg-[#eaece9]' : 'border-white/10 bg-[#0d131c]'
-                    }`}
-                >
-                    <img
-                        src={artSrc}
-                        alt=""
-                        aria-hidden="true"
-                        className="pointer-events-none absolute inset-0 h-full w-full object-cover object-right opacity-85"
-                    />
-                    <div
-                        aria-hidden="true"
-                        className={`pointer-events-none absolute inset-0 ${
-                            isLight
-                                ? 'bg-gradient-to-r from-[#f2f5f2]/95 via-[#f2f5f2]/75 to-transparent'
-                                : 'bg-gradient-to-r from-[#090d13]/95 via-[#090d13]/75 to-transparent'
-                        }`}
-                    />
-                    <div className="relative z-10 flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2.5">
-                            <button
-                                type="button"
-                                className="grid h-9 w-9 place-items-center rounded-lg border border-rule bg-panel/90 text-ink transition-colors hover:bg-raised disabled:opacity-50"
-                                aria-label="Back to home"
-                                disabled={busy}
-                                onClick={onBack}
-                            >
-                                <ArrowLeft size={16} aria-hidden="true" />
-                            </button>
-                            <Brand />
-                        </div>
-                        <button
-                            type="button"
-                            className="grid h-9 w-9 shrink-0 place-items-center rounded-lg border border-rule bg-panel/90 text-ink transition-colors hover:bg-raised"
-                            aria-label="Toggle theme"
-                            onClick={toggleTheme}
-                        >
-                            {theme === 'dark' ? (
-                                <Sun size={17} aria-hidden="true" />
-                            ) : (
-                                <Moon size={17} aria-hidden="true" />
-                            )}
-                        </button>
+            <main className="au-stage">
+                <AuthVisualPanel mode={register ? 'register' : 'login'} />
+
+                <section className="au-panel" aria-labelledby="auth-title">
+                    <div className="au-panel-top">
+                        <span className="au-symbol" aria-hidden="true"><Wordmark /></span>
+                        <BackendConnection inline />
                     </div>
-                </div>
-
-                {/* Desktop minimal top bar */}
-                <div className="hidden items-center justify-between gap-3 lg:flex">
-                    <button
-                        type="button"
-                        className="inline-flex min-h-9 items-center gap-1.5 rounded-md px-2 text-xs font-medium text-secondary transition-colors hover:bg-raised hover:text-ink disabled:opacity-50"
-                        disabled={busy}
-                        onClick={onBack}
-                    >
-                        <ArrowLeft size={15} aria-hidden="true" />
-                        <span>Back to home</span>
-                    </button>
-
-                    <button
-                        type="button"
-                        className="grid h-9 w-9 place-items-center rounded-lg border border-rule bg-panel text-secondary transition-colors hover:bg-raised hover:text-ink"
-                        aria-label="Toggle theme"
-                        onClick={toggleTheme}
-                    >
-                        {theme === 'dark' ? (
-                            <Sun size={17} aria-hidden="true" />
-                        ) : (
-                            <Moon size={17} aria-hidden="true" />
-                        )}
-                    </button>
-                </div>
-
-                {/* Minimal, balanced authentication form */}
-                <div className="mx-auto mb-auto mt-3 w-full max-w-[380px] py-2 sm:py-4 lg:my-auto lg:py-6">
-                    <header className="mb-7">
-                        <span
-                            className="mb-4 block h-0.5 w-7 rounded-full bg-action"
-                            aria-hidden="true"
-                        />
-                        <h1 className="text-[1.75rem] font-semibold tracking-tight text-ink sm:text-[2rem]">
-                            {register ? 'Create account' : 'Sign in'}
-                        </h1>
-                        <p className="mt-2 text-sm leading-relaxed text-secondary">
+                    <div className="au-title" key={mode}>
+                        <h1 id="auth-title">{register ? 'Create your account' : 'Welcome back'}</h1>
+                        <p>
                             {register
-                                ? 'Open a virtual ₹1,00,000 paper account. No real money required.'
-                                : 'Welcome back. Enter your email and password to continue.'}
+                                ? 'Start practising with ₹1,00,000 in virtual funds.'
+                                : 'Sign in to see your portfolio, orders and price alerts.'}
                         </p>
-                    </header>
+                    </div>
 
-                    <BackendConnection className="mb-5" />
+                    <Notice error>{error}</Notice>
+                    <Notice>{message || sessionNotice}</Notice>
 
-                    {(sessionNotice || error || message) && (
-                        <div className="mb-5">
-                            <Notice error>{error}</Notice>
-                            <Notice>{message || sessionNotice}</Notice>
-                        </div>
-                    )}
-
-                    <form onSubmit={submit} noValidate className="grid gap-4">
+                    <form onSubmit={submit} noValidate>
                         {register && (
-                            <div className="grid gap-1.5">
-                                <label
-                                    htmlFor="auth-display-name"
-                                    className="text-xs font-medium text-ink"
-                                >
-                                    Display name
-                                </label>
-                                <input
-                                    id="auth-display-name"
-                                    name="name"
-                                    type="text"
-                                    required
-                                    maxLength={80}
-                                    autoComplete="name"
-                                    enterKeyHint="next"
-                                    placeholder="Your display name"
-                                    value={name}
-                                    onChange={(event) => {
-                                        setName(event.target.value);
-                                        clearFieldError('name');
-                                    }}
-                                    disabled={busy}
-                                    aria-invalid={Boolean(fieldErrors.name)}
-                                    aria-describedby={
-                                        fieldErrors.name ? 'auth-name-error' : undefined
-                                    }
-                                    className={`${inputSurface} ${
-                                        fieldErrors.name
-                                            ? 'border-[var(--bad)] focus:border-[var(--bad)] focus:ring-[var(--bad)]/20'
-                                            : 'border-rule focus:border-action focus:ring-action/20'
-                                    }`}
-                                />
-                                {fieldErrors.name && (
-                                    <p
-                                        id="auth-name-error"
-                                        role="alert"
-                                        className="text-xs text-[var(--bad)]"
-                                    >
-                                        {fieldErrors.name}
-                                    </p>
-                                )}
+                            <div className="au-reveal">
+                                <Field id="auth-display-name" label="Display name" type="text" maxLength={80}
+                                    autoComplete="name" enterKeyHint="next" placeholder="Your name"
+                                    value={name} {...field('name', setName)} />
                             </div>
                         )}
+                        <Field id="auth-email" label="Email address" type="email" maxLength={254} spellCheck={false}
+                            autoComplete={register ? 'email' : 'username'} enterKeyHint="next"
+                            placeholder="name@example.com" value={email} {...field('email', setEmail)} />
+                        <Field id="auth-password" label="Password" type={visible ? 'text' : 'password'}
+                            minLength={register ? MIN_LENGTH : 1}
+                            autoComplete={register ? 'new-password' : 'current-password'} enterKeyHint="done"
+                            placeholder={register ? 'Choose a password' : 'Enter your password'}
+                            value={password} {...field('password', setPassword)}
+                            hint={register && (
+                                <PasswordRule length={password.length} bytes={passwordBytes} blank={!password.trim()} />
+                            )}>
+                            <button type="button" className="au-eye" disabled={busy} aria-pressed={visible}
+                                aria-label={visible ? 'Hide password' : 'Show password'}
+                                onClick={() => setVisible((current) => !current)}>
+                                {visible ? <EyeOff size="1.125rem" aria-hidden="true" /> : <Eye size="1.125rem" aria-hidden="true" />}
+                            </button>
+                        </Field>
 
-                        <div className="grid gap-1.5">
-                            <label htmlFor="auth-email" className="text-xs font-medium text-ink">
-                                Email address
-                            </label>
-                            <input
-                                id="auth-email"
-                                name="email"
-                                type="email"
-                                required
-                                maxLength={254}
-                                spellCheck={false}
-                                autoComplete={register ? 'email' : 'username'}
-                                enterKeyHint="next"
-                                placeholder="you@example.com"
-                                value={email}
-                                onChange={(event) => {
-                                    setEmail(event.target.value);
-                                    clearFieldError('email');
-                                }}
-                                disabled={busy}
-                                aria-invalid={Boolean(fieldErrors.email)}
-                                aria-describedby={
-                                    fieldErrors.email ? 'auth-email-error' : undefined
-                                }
-                                className={`${inputSurface} ${
-                                    fieldErrors.email
-                                        ? 'border-[var(--bad)] focus:border-[var(--bad)] focus:ring-[var(--bad)]/20'
-                                        : 'border-rule focus:border-action focus:ring-action/20'
-                                }`}
-                            />
-                            {fieldErrors.email && (
-                                <p
-                                    id="auth-email-error"
-                                    role="alert"
-                                    className="text-xs text-[var(--bad)]"
-                                >
-                                    {fieldErrors.email}
-                                </p>
-                            )}
-                        </div>
-
-                        <div className="grid gap-1.5">
-                            <div className="flex items-baseline justify-between gap-2">
-                                <label
-                                    htmlFor="auth-password"
-                                    className="text-xs font-medium text-ink"
-                                >
-                                    Password
-                                </label>
-                                {register && (
-                                    <span
-                                        id="auth-password-hint"
-                                        className={`text-[11px] tabular-nums ${
-                                            passwordBytes > 72
-                                                ? 'font-medium text-[var(--bad)]'
-                                                : password.trim().length > 0 && password.length >= 12
-                                                  ? 'font-medium text-action'
-                                                  : 'text-secondary'
-                                        }`}
-                                    >
-                                        12+ chars · {passwordBytes}/72 bytes
-                                    </span>
-                                )}
-                            </div>
-
-                            <div
-                                className={`flex min-h-11 items-center rounded-lg border bg-panel pr-1.5 transition-colors hover:border-secondary/50 focus-within:border-action focus-within:ring-2 focus-within:ring-action/20 ${
-                                    fieldErrors.password ? 'border-[var(--bad)]' : 'border-rule'
-                                }`}
-                            >
-                                <input
-                                    id="auth-password"
-                                    name="password"
-                                    type={visible ? 'text' : 'password'}
-                                    required
-                                    minLength={register ? 12 : 1}
-                                    autoComplete={
-                                        register ? 'new-password' : 'current-password'
-                                    }
-                                    enterKeyHint="done"
-                                    placeholder={
-                                        register ? 'Minimum 12 characters' : 'Enter your password'
-                                    }
-                                    value={password}
-                                    onChange={(event) => {
-                                        setPassword(event.target.value);
-                                        clearFieldError('password');
-                                    }}
-                                    disabled={busy}
-                                    aria-invalid={Boolean(fieldErrors.password)}
-                                    aria-describedby={
-                                        [
-                                            register ? 'auth-password-hint' : '',
-                                            fieldErrors.password ? 'auth-password-error' : '',
-                                        ]
-                                            .filter(Boolean)
-                                            .join(' ') || undefined
-                                    }
-                                    className="w-full min-w-0 bg-transparent px-3.5 py-2.5 text-sm text-ink placeholder:text-secondary/65 focus:outline-none"
-                                />
-                                <button
-                                    type="button"
-                                    className="grid h-8 w-8 shrink-0 place-items-center rounded-md text-secondary transition-colors hover:bg-raised hover:text-ink"
-                                    aria-label={visible ? 'Hide password' : 'Show password'}
-                                    aria-pressed={visible}
-                                    onClick={() => setVisible((current) => !current)}
-                                    disabled={busy}
-                                >
-                                    {visible ? (
-                                        <EyeOff size={16} aria-hidden="true" />
-                                    ) : (
-                                        <Eye size={16} aria-hidden="true" />
-                                    )}
-                                </button>
-                            </div>
-
-                            {fieldErrors.password && (
-                                <p
-                                    id="auth-password-error"
-                                    role="alert"
-                                    className="text-xs text-[var(--bad)]"
-                                >
-                                    {fieldErrors.password}
-                                </p>
-                            )}
-                        </div>
-
-                        <button
-                            type="submit"
-                            className="mt-2 inline-flex min-h-11 w-full items-center justify-center gap-2 rounded-lg bg-action px-4 py-2.5 text-sm font-semibold text-action-ink shadow-xs transition-all hover:brightness-105 disabled:opacity-60"
-                            disabled={busy || !backendReady}
-                            aria-disabled={busy || !backendReady}
-                        >
-                            {busy ? (
-                                <>
-                                    <LoaderCircle size={17} className="spin" aria-hidden="true" />
-                                    <span>
-                                        {register ? 'Creating account…' : 'Signing in…'}
-                                    </span>
-                                </>
-                            ) : (
-                                <>
-                                    <span>{register ? 'Create account' : 'Sign in'}</span>
-                                    <ArrowRight size={16} aria-hidden="true" />
-                                </>
-                            )}
+                        <button type="submit" className="au-submit" data-busy={busy} disabled={busy || !canSubmit}
+                            aria-disabled={busy || !canSubmit}>
+                            {busy
+                                ? (register ? 'Creating account…' : waiting ? 'Waiting for the simulator…' : 'Signing in…')
+                                : (register ? 'Create account' : 'Sign in')}
+                            {busy
+                                ? <LoaderCircle size="1.1875rem" className="spin" aria-hidden="true" />
+                                : <ArrowRight size="1.1875rem" aria-hidden="true" />}
                         </button>
                     </form>
 
-                    <p className="mt-6 text-center text-sm text-secondary">
+                    <p className="au-switch">
                         {register ? 'Already have an account?' : 'New to TradeFlow?'}{' '}
-                        <button
-                            type="button"
-                            className="font-semibold text-action transition-opacity hover:underline disabled:opacity-50"
-                            disabled={busy}
-                            onClick={() => switchMode(register ? 'login' : 'register')}
-                        >
+                        <button type="button" disabled={busy} onClick={() => switchMode(register ? 'login' : 'register')}>
                             {register ? 'Sign in' : 'Create account'}
                         </button>
                     </p>
-                </div>
-
-                {/* Subtle single-line footer on mobile; left artwork panel carries the label on desktop */}
-                <p className="text-center font-mono text-[10px] uppercase tracking-[0.14em] text-secondary lg:hidden">
-                    Educational paper-trading simulation
-                </p>
-                <div className="hidden h-4 lg:block" aria-hidden="true" />
-            </section>
-        </main>
+                </section>
+            </main>
+        </div>
     );
 }

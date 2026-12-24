@@ -20,7 +20,15 @@ public final class BacktestEngine {
     public record Result(String status, int samples, BigDecimal startingCapital,
                          BigDecimal finalEquity, BigDecimal returnPercent,
                          BigDecimal benchmarkReturnPercent, RiskMetrics.Metrics risk,
-                         List<RiskMetrics.Point> equity, List<Fill> fills) {
+                         List<RiskMetrics.Point> equity, List<Fill> fills, Summary summary) {
+    }
+
+    /**
+     * @param openShares      shares still held at the end, valued at the last recorded price
+     * @param exposurePercent share of observations at which the strategy held stock
+     */
+    public record Summary(int closedTrades, int winningTrades, BigDecimal finalCash, long openShares,
+                          BigDecimal exposurePercent) {
     }
 
     private BacktestEngine() {
@@ -37,7 +45,7 @@ public final class BacktestEngine {
         };
         if (points.size() < minimum) {
             return new Result("INSUFFICIENT_DATA", points.size(), capital, null, null,
-                    null, null, List.of(), List.of());
+                    null, null, List.of(), List.of(), null);
         }
         for (int i = 1; i < points.size(); i++) {
             if (!points.get(i).time().isAfter(points.get(i - 1).time())) {
@@ -53,6 +61,9 @@ public final class BacktestEngine {
         BigDecimal cash = capital;
         long shares = 0;
         String pending = null;
+        int closed = 0;
+        int winning = 0;
+        int exposed = 0;
         Integer previousRelation = null;
         List<Fill> fills = new ArrayList<>();
         List<RiskMetrics.Point> equity = new ArrayList<>();
@@ -69,10 +80,17 @@ public final class BacktestEngine {
                 }
             } else if ("SELL".equals(pending) && shares > 0) {
                 cash = cash.add(price.multiply(BigDecimal.valueOf(shares)));
+                closed++;
+                if (price.compareTo(fills.get(fills.size() - 1).price()) > 0) {
+                    winning++;
+                }
                 fills.add(new Fill(point.time(), "SELL", shares, price));
                 shares = 0;
             }
             pending = null;
+            if (shares > 0) {
+                exposed++;
+            }
             equity.add(new RiskMetrics.Point(point.time(),
                     cash.add(price.multiply(BigDecimal.valueOf(shares)))));
             switch (strategy) {
@@ -122,7 +140,9 @@ public final class BacktestEngine {
                 .multiply(BigDecimal.valueOf(benchmarkShares)));
         return new Result("COMPLETE", points.size(), capital, finalEquity,
                 returns(finalEquity, capital), returns(benchmark, capital),
-                RiskMetrics.calculate(equity), List.copyOf(equity), List.copyOf(fills));
+                RiskMetrics.calculate(equity), List.copyOf(equity), List.copyOf(fills),
+                new Summary(closed, winning, cash, shares, PortfolioMetrics.percent(
+                        BigDecimal.valueOf(exposed), BigDecimal.valueOf(points.size()))));
     }
 
     private static long affordable(BigDecimal cash, BigDecimal price) {

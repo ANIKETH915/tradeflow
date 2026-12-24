@@ -3,6 +3,7 @@ package com.tradeflow.analytics;
 import com.tradeflow.dto.PriceHistoryResponse;
 
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
@@ -38,7 +39,10 @@ public final class MarketChart {
             String interval,
             long intervalSeconds,
             Instant asOf,
-            List<Bar> bars
+            List<Bar> bars,
+            /* Last recorded close before the window, or the first open when nothing earlier exists. */
+            BigDecimal referencePrice,
+            BigDecimal changePercent
     ) {
     }
 
@@ -84,14 +88,20 @@ public final class MarketChart {
                         ema20.get(candle.start()), rsi14.get(candle.start())
                 ))
                 .toList();
+        int hidden = candles.size() - bars.size();
+        BigDecimal reference = bars.isEmpty() ? null
+                : hidden > 0 ? candles.get(hidden - 1).close() : bars.get(0).open();
         return new Response(history.symbol(), history.currency(), history.marketDataMode(),
-                range, interval, seconds, asOf, bars);
+                range, interval, seconds, asOf, bars, reference,
+                reference == null ? null : bars.get(bars.size() - 1).close().subtract(reference)
+                        .multiply(BigDecimal.valueOf(100)).divide(reference, 2, RoundingMode.HALF_UP));
     }
 
     private static Map<Instant, BigDecimal> index(List<TechnicalIndicators.IndicatorPoint> points) {
         return points.stream().collect(Collectors.toMap(
                 TechnicalIndicators.IndicatorPoint::time,
-                TechnicalIndicators.IndicatorPoint::value
+                // Prices have two decimals; four keep the lines smooth without a 34-digit payload.
+                point -> point.value().setScale(4, RoundingMode.HALF_UP)
         ));
     }
 }

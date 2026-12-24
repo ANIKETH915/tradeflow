@@ -13,12 +13,7 @@ node_modules/
 dist/
 .vite/
 
-# Testing Files, Verification Scripts & Reports (preserved locally outside GitHub)
-/backend/src/test/
-/desktop/src/test/
-/frontend/tests/
-/frontend/src/utils/priceHistory.js
-/scripts/Test-PostgreSQL.ps1
+# Generated Test Reports (the tests themselves belong in the repository)
 coverage/
 playwright-report/
 test-results/
@@ -49,7 +44,8 @@ surefire-reports/
 *.zip
 .cache/
 
-# IDE Configurations
+# Local Editor & Tool Configurations
+.claude/
 .idea/
 *.iml
 .vscode/

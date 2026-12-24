@@ -1,9 +1,3 @@
-export function visibleBars(bars, count, offset = 0) {
-    const size = Math.min(bars.length, Math.max(1, count));
-    const start = Math.max(0, bars.length - size - Math.max(0, offset));
-    return bars.slice(start, start + size);
-}
-
 export function priceDomain(bars, indicators = []) {
     const values = bars.flatMap((bar) => [bar.low, bar.high, ...indicators.map((key) => bar[key])])
         .filter((value) => value !== null && value !== undefined && Number.isFinite(Number(value)))
@@ -19,31 +13,19 @@ export function priceDomain(bars, indicators = []) {
     return [Math.max(0, low - padding), high + padding];
 }
 
-// Break lines across unrecorded intervals and unavailable indicator values.
-export function lineSegments(bars, key, intervalSeconds, x, y) {
+/** Splits a series at each pause in recording and wherever an indicator has no value yet. */
+export function lineSegments(bars, key, pauses, x, y) {
     const segments = [];
-    let segment = [];
-    let previous = null;
-
+    let open = false;
     for (const bar of bars) {
-        const time = Date.parse(bar.start);
         const value = bar[key];
-        const valid = value !== null && value !== undefined && Number.isFinite(Number(value));
-
-        if (!valid || (previous !== null && time - previous > intervalSeconds * 1000)) {
-            if (segment.length) {
-                segments.push(segment);
-            }
-            segment = [];
+        if (value === null || value === undefined || !Number.isFinite(Number(value))) {
+            open = false;
+            continue;
         }
-        if (valid) {
-            segment.push([x(bar), y(Number(value))]);
-        }
-        previous = time;
-    }
-
-    if (segment.length) {
-        segments.push(segment);
+        if (!open || pauses.has(bar.start)) segments.push([]);
+        segments.at(-1).push([x(bar), y(Number(value))]);
+        open = true;
     }
     return segments;
 }

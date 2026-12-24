@@ -1,42 +1,37 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import {
-    CheckCircle2,
-    Clock,
-    Info,
-    RefreshCw,
-    SlidersHorizontal,
-    XCircle,
-} from 'lucide-react';
+import { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
+import { ArrowRight } from 'lucide-react';
 
-import ScrollableTable from './ScrollableTable.jsx';
-import { Loading, Notice } from './Feedback.jsx';
+import { Notice } from './Feedback.jsx';
+import OrderEditor from './OrderEditor.jsx';
+import { ExpiryFields, PriceFields } from './OrderFields.jsx';
+import { problemOf } from './OrderImpact.jsx';
+import { CancelOrder, PastOrders, PendingOrders } from './OrderLists.jsx';
+import OrderOutcome from './OrderOutcome.jsx';
+import { useOrderPreviews } from './OrderPreview.jsx';
+import OrderReview from './OrderReview.jsx';
+import StockMark from './landing/StockMark.jsx';
+import { Toast } from './MarketTrade.jsx';
+import { PageHead } from './PageParts.jsx';
+import PriceHistory from './PriceHistory.jsx';
+import QuantityPicker from './QuantityPicker.jsx';
+import { Price } from './overview/Markets.jsx';
+import { useChartHistory } from '../hooks/useTradingDesk.js';
 import {
-    buildOrder,
-    conditionalOrdersApi,
-    isConnectivityFailure,
-    isUncertain,
-    newOrderId,
-    orderTypes,
+    buildOrder, buildPreviews, conditionalOrdersApi, emptyOrderForm, isConnectivityFailure, isUncertain, newOrderId, orderChoices, orderTypes, rejectionText,
 } from '../services/conditionalOrdersApi.js';
-import { dateTime, inr, multiplyPaise, paiseToNumber } from '../utils/format.js';
+import { inr, parsePaise, validateQuantity } from '../utils/format.js';
+import { tickOf } from '../utils/priceLevels.js';
+import { moveLevel, PENDING_LIMIT, planLevels, priceFields, slotsFor, startFrom } from '../utils/planner.js';
+import { impactOf, orderLimit, TICKET_TYPES } from '../utils/ticket.js';
 
-const TYPE_DESCRIPTIONS = {
-    LIMIT_BUY: 'Buys automatically when the simulated quote reaches or falls below your target.',
-    LIMIT_SELL: 'Sells automatically when the simulated quote reaches or rises above your target.',
-    STOP_LOSS: 'Sells automatically when the simulated quote falls to or below your stop price.',
-};
+const HISTORY_SIZE = 20;
+const OUTCOME = { PENDING: 'waiting for its price', FILLED: 'filled', CANCELLED: 'cancelled', REJECTED: 'not accepted', EXPIRED: 'expired' };
 
-function statusBadgeClass(status) {
-    if (status === 'FILLED') {
-        return 'border-gain/35 bg-gain/12 text-gain';
-    }
-    if (status === 'REJECTED') {
-        return 'border-loss/35 bg-loss/12 text-loss';
-    }
-    if (status === 'PENDING') {
-        return 'border-action/35 bg-action/12 text-action';
-    }
-    return 'border-rule bg-raised text-secondary';
+function outcome(orders) {
+    return orders.map(order => {
+        const reason = rejectionText(order);
+        return `${orderTypes[order.type]} for ${order.quantity} ${order.symbol}: ${OUTCOME[order.status]}${order.executionPrice == null ? '' : ` at ${inr(order.executionPrice)}`}${reason ? `. ${reason}` : '.'}`;
+    }).join(' ');
 }
 
 export default function ConditionalOrders({
@@ -49,12 +44,19 @@ export default function ConditionalOrders({
     selectedSymbol,
     tradingPaused,
     backendReady = true,
+    ref,
+    view,
+    onView,
+    updatedAt,
+    plan,
+    tools,
 }) {
     const [symbol, setSymbol] = useState('');
     const [type, setType] = useState('LIMIT_BUY');
-    const [quantity, setQuantity] = useState('1');
-    const [target, setTarget] = useState('');
+    const [form, setForm] = useState(emptyOrderForm);
     const [orders, setOrders] = useState(null);
+    const [historyQuery, setHistoryQuery] = useState({ status: 'COMPLETED', page: 0 });
+    const [editing, setEditing] = useState(null);
     const [loading, setLoading] = useState(false);
     const [refreshing, setRefreshing] = useState(false);
     const [working, setWorking] = useState(false);
@@ -67,8 +69,14 @@ export default function ConditionalOrders({
     const lock = useRef(false);
     const alive = useRef(true);
     const ordersRef = useRef(null);
+    const historyQueryRef = useRef(historyQuery);
     const retryRef = useRef(null);
     const inFlightRef = useRef(false);
+    const reportedRef = useRef(null);
+    const [review, setReview] = useState(null);
+    const [placing, setPlacing] = useState(null);
+    const [note, setNote] = useState('');
+    const [cancelling, setCancelling] = useState(null);
 
     const activeSymbol = stocks.some((stock) => stock.symbol === symbol)
         ? symbol
@@ -76,13 +84,43 @@ export default function ConditionalOrders({
           ? selectedSymbol
           : stocks[0]?.symbol ?? '';
     const selected = stocks.find((stock) => stock.symbol === activeSymbol);
-    const shares = portfolio.holdings.find((item) => item.symbol === activeSymbol)?.quantity ?? 0;
-    const pending = orders?.filter((order) => order.status === 'PENDING') ?? [];
-    const closed = orders?.filter((order) => order.status !== 'PENDING') ?? [];
+    const holding = portfolio.holdings.find((item) => item.symbol === activeSymbol);
+    const pending = orders?.pending.items ?? [];
+    const history = orders?.history;
+    const previews = useOrderPreviews(
+        token,
+        buildPreviews(activeSymbol, type, form),
+        `${selected?.price}|${portfolio.availableCash}|${holding?.quantity}|${holding?.availableQuantity}`,
+        visible && backendReady && !placing
+    );
+    const chart = useChartHistory({ symbol: visible ? activeSymbol : '', range: view.range, interval: view.interval, updatedAt, backendReady });
+    const changeForm = (patch) => setForm((current) => ({ ...current, ...patch }));
+    const clearPrices = () => changeForm({
+        limitPrice: '', stopPrice: '', takeProfitPrice: '', trailValue: '',
+    });
 
-    const estimatedPaise = multiplyPaise(target, quantity);
-    const estimatedTotal =
-        estimatedPaise != null && estimatedPaise > 0n ? paiseToNumber(estimatedPaise) : null;
+    function choose(next) {
+        // A price typed for one stock or type of order never carries into another.
+        setNote('');
+        setError('');
+        if (next.symbol) setSymbol(next.symbol);
+        if (next.type) setType(next.type);
+        clearPrices();
+    }
+
+    useEffect(() => {
+        // Another page asked to plan an order for one stock.
+        if (!plan) return;
+        setSymbol(plan.symbol);
+        setType(plan.type);
+        setForm({ ...emptyOrderForm, quantity: String(plan.quantity || 1) });
+    }, [plan]);
+
+    function report(changed, prefix = '') {
+        const text = prefix + outcome(changed);
+        reportedRef.current = { text, orders: changed };
+        setMessage(text);
+    }
 
     function updateRetry(next) {
         retryRef.current = next;
@@ -112,30 +150,47 @@ export default function ConditionalOrders({
             if (initial) setLoading(true);
             if (manual) setRefreshing(true);
             try {
-                const data = await conditionalOrdersApi.list(token);
-                if (!Array.isArray(data)) {
-                    throw new Error('Unexpected orders response.');
+                const wanted = historyQueryRef.current;
+                const [pendingPage, historyPage] = await Promise.all([
+                    conditionalOrdersApi.list(token, { status: 'PENDING', size: 50 }),
+                    conditionalOrdersApi.list(token, { ...wanted, size: HISTORY_SIZE }),
+                ]);
+                const unverified = retryRef.current;
+                let found = [];
+                if (unverified) {
+                    found = [...new Map([...pendingPage.items, ...historyPage.items]
+                        .filter((order) => [order.id, order.exitPlanId].includes(unverified.body.id))
+                        .map((order) => [order.id, order])).values()];
+                    if (!found.length && manual) {
+                        found = await conditionalOrdersApi.find(token, unverified);
+                    }
                 }
                 if (alive.current && version === sequence.current) {
+                    const data = { pending: pendingPage, history: historyPage };
                     ordersRef.current = data;
                     setOrders(data);
                     setLoadError('');
-                    if (retryRef.current) {
-                        const found = data.find((order) => order.id === retryRef.current.id);
-                        if (found) {
+                    // A reported order can fill or expire later, so its message must not stay "PENDING".
+                    const reported = reportedRef.current;
+                    if (reported?.orders.some((order) => order.status === 'PENDING'
+                        && !pendingPage.items.some((item) => item.id === order.id))) {
+                        const latest = reported.orders.map((order) =>
+                            [...pendingPage.items, ...historyPage.items].find((item) => item.id === order.id));
+                        reportedRef.current = null;
+                        setMessage((current) => current !== reported.text ? current
+                            : latest.every(Boolean) ? outcome(latest) : '');
+                    }
+                    if (unverified && retryRef.current === unverified) {
+                        if (found.length) {
                             updateRetry(null);
                             setError('');
-                            setMessage(
-                                `Verified ${found.symbol} · ${found.status}${
-                                    found.rejectionReason ? ` — ${found.rejectionReason}` : ''
-                                }.`
-                            );
-                            setTarget('');
+                            report(found, 'Verified: ');
+                            clearPrices();
                         } else if (manual) {
                             setRetryCheckedMissing(true);
                             setError('');
                             setMessage(
-                                'Order ID not found in recent orders. Retry the same request safely or dismiss this warning.'
+                                'The simulator has no order for this request. Retry the same request safely or dismiss this warning.'
                             );
                         }
                     }
@@ -163,40 +218,45 @@ export default function ConditionalOrders({
         if (visible && backendReady) reload(false);
     }, [visible, stocks, backendReady, reload]);
 
-    async function mutate(action, draft = null) {
-        if (!backendReady || lock.current) return;
+    function showHistory(next) {
+        historyQueryRef.current = next;
+        setHistoryQuery(next);
+        reload(false, true);
+    }
+
+    async function mutate(action, draft = null, keepForm = false) {
+        if (!backendReady || lock.current) return { error: 'Another request is still running. Try again in a moment.' };
         lock.current = true;
         setWorking(true);
         setError('');
         setMessage('');
         let hitConnectivity = false;
+        let answer = {};
         try {
             const result = await action();
-            if (!alive.current) return;
-            if (!result?.id || !['PENDING', 'FILLED', 'REJECTED', 'CANCELLED'].includes(result.status)) {
-                throw new Error('Unexpected order response.');
-            }
+            if (!alive.current) return answer;
+            const changed = result.takeProfit ? [result.takeProfit, result.stopLoss] : [result];
             updateRetry(null);
-            setMessage(
-                `${result.symbol} · ${result.status}${
-                    result.rejectionReason ? ` — ${result.rejectionReason}` : ''
-                }`
-            );
-            if (draft) setTarget('');
+            if (changed.some((order) => order.status === 'REJECTED')) setError(outcome(changed));
+            else report(changed);
+            if (draft && !keepForm) clearPrices();
+            answer = { orders: changed };
         } catch (failure) {
-            if (!alive.current) return;
+            if (!alive.current) return answer;
             if (failure.status === 401) {
                 onLogout('Session expired. Review conditional orders before submitting again.');
-                return;
+                return answer;
             }
             hitConnectivity = isConnectivityFailure(failure);
+            answer = { error: failure.message, uncertain: isUncertain(failure) };
             if (draft && isUncertain(failure)) {
                 updateRetry(draft);
                 setError(
                     'Order outcome unknown. Check status or retry this same request ID only.'
                 );
             } else {
-                if (draft && !isUncertain(failure)) updateRetry(null);
+                // A rate-limited retry says nothing about whether the first attempt was accepted.
+                if (draft && [400, 404, 409].includes(failure.status)) updateRetry(null);
                 setError(
                     failure.message +
                         (isUncertain(failure) ? ' Refresh to verify the result.' : '')
@@ -212,432 +272,181 @@ export default function ConditionalOrders({
                 if (alive.current) setWorking(false);
             }
         }
+        return answer;
     }
+
+    // Market & Trade places and changes orders here, so there is one lock and one unverified request.
+    useImperativeHandle(ref, () => ({
+        place: draft => {
+            if (retryRef.current) return { error: 'An earlier order is not confirmed yet.', uncertain: true };
+            if (tradingPaused) return { error: 'Trading is paused until your account is up to date.' };
+            return mutate(() => conditionalOrdersApi.create(token, draft), draft, true);
+        },
+        cancel: id => mutate(() => conditionalOrdersApi.cancel(token, id)),
+        modify: (order, change) => mutate(() => conditionalOrdersApi.modify(token, order.id, change)),
+    }));
+
+    const buying = type === 'LIMIT_BUY';
+    const ticket = { symbol: activeSymbol, side: buying ? 'buy' : 'sell', type: type.startsWith('LIMIT') ? 'LIMIT' : type, form };
+    const valid = validateQuantity(form.quantity);
+    const quantity = valid ? Number(form.quantity) : 0;
+    const owned = holding?.quantity ?? 0;
+    const sellable = holding?.availableQuantity ?? 0;
+    const price = selected?.price ?? 0;
+    const impact = impactOf({ draft: ticket, quantity, price, portfolio, owned, sellable, previews: previews.previews });
+    // Each leg of an exit plan must still be waiting for its price.
+    const planInvalid = type === 'EXIT_PLAN' && Boolean(previews.previews?.some(item => item.priceBasis === 'CURRENT_QUOTE'));
+    const check = buildOrder('check', activeSymbol, type, form);
+    const complete = priceFields(type).every(field => String(form[field]).trim()) && (form.timeInForce !== 'GTD' || form.expiresAt);
+    const waiting = orders?.pending.totalElements ?? 0;
+    const full = waiting + slotsFor(type) > PENDING_LIMIT;
+    const problem = !selected ? 'Choose a stock.' : form.quantity === '' ? 'Enter how many shares you want.'
+        : problemOf({ draft: ticket, stock: selected, valid, quantity, impact, owned, sellable, previews: previews.previews, planInvalid })
+            || (full ? `You can have ${PENDING_LIMIT} orders waiting at once${type === 'EXIT_PLAN' ? ', and an exit plan uses two' : ''}. Cancel one to make room.` : '')
+            || (complete && check.error) || '';
+    const limitPrice = buying ? parsePaise(form.limitPrice) : null;
+    const most = orderLimit({ side: ticket.side, price: limitPrice || parsePaise(price) || 0n, cash: parsePaise(portfolio.availableCash), sellable });
+    const disabled = !backendReady || tradingPaused || working || orders === null || !!loadError || !!retry;
+    const cancelDisabled = !backendReady || working || orders === null || !!loadError;
+
+    const tick = tickOf(selected);
+    const drawn = planLevels(type, form, price, tick);
+    const levels = [
+        ...(holding ? [{ key: 'cost', label: 'Average cost', price: holding.averagePrice, tone: 'cost' }] : []),
+        ...drawn.map(level => ({ ...level, tick, onMove: disabled ? undefined : next => changeForm(moveLevel(level.key, form, price, Number(next), tick)) })),
+    ];
+    // Selling above the average cost is a gain and below it is a loss, so the shading starts there.
+    const zones = holding && !buying ? drawn.filter(level => level.key !== 'limitPrice' || type === 'LIMIT_SELL')
+        .map(level => ({ key: level.key, from: holding.averagePrice, to: level.price, tone: level.price >= holding.averagePrice ? 'gain' : 'loss' })) : [];
+    const simple = useMemo(() => ({ ...view, mode: 'simple' }), [view]);
 
     function submit(event) {
         event.preventDefault();
-        if (!backendReady || tradingPaused || lock.current || retry || loading || !orders || loadError) return;
+        if (disabled || lock.current || loading || problem) return;
         let draft;
         try {
-            draft = buildOrder(newOrderId(), activeSymbol, type, quantity, target);
+            draft = buildOrder(newOrderId(), activeSymbol, type, form);
         } catch {
             setError('Order creation requires localhost or a secure HTTPS connection.');
             return;
         }
-        if (!draft) {
-            setError('Enter a valid whole-share quantity and positive price (up to two decimals).');
+        if (draft.error) {
+            setMessage('');
+            setError(draft.error);
             return;
         }
-        mutate(() => conditionalOrdersApi.create(token, draft), draft);
+        setError('');
+        setNote('');
+        setReview({ kind: type, order: draft, side: ticket.side, symbol: activeSymbol, quantity, price, reviewedAt: performance.now() });
     }
 
-    const disabled = !backendReady || tradingPaused || working || orders === null || !!loadError || !!retry;
-    const cancelDisabled = !backendReady || working || orders === null || !!loadError;
+    async function confirm() {
+        if (placing || disabled) return;
+        setNote('');
+        setPlacing({ impact, previews: previews.previews });
+        const answer = await mutate(() => conditionalOrdersApi.create(token, review.order), review.order);
+        if (!alive.current) return;
+        setPlacing(null);
+        if (answer.error && !answer.uncertain) {
+            setError('');
+            setNote(answer.error);
+        } else setReview(null);
+    }
+
+    if (!visible) return null;
+    const nameOf = item => stocks.find(stock => stock.symbol === item)?.companyName ?? item;
+    const paused = !backendReady ? 'Orders are paused until TradeFlow reconnects.'
+        : retry ? 'An earlier order is not confirmed yet. Check it above first.'
+            : tradingPaused ? 'Orders are paused until your account is up to date.' : '';
 
     return (
-        <div hidden={!visible}>
-            <div className="flex min-w-0 flex-col gap-5">
-                {/* Compact Header + Summary Strip */}
-                <div className="flex flex-wrap items-end justify-between gap-3">
+        <div className="mk pg">
+            <PageHead title="Conditional Orders" text="Choose your price. The simulator watches it for you." tools={tools} />
+            <Notice error>{loadError}</Notice>
+            {retry && (
+                <div className="co-retry" role="alert">
+                    <p><b>We could not confirm your last order.</b> {orderChoices[retry.type]} for {retry.body.quantity} {retry.body.symbol}. Check it before you place another.</p>
                     <div>
-                        <h1 className="text-xl font-semibold tracking-tight text-ink sm:text-2xl">
-                            Conditional orders
-                        </h1>
-                        <p className="mt-0.5 text-xs text-secondary sm:text-sm">
-                            Set automated limit buy, limit sell, and stop-loss triggers on simulated
-                            quotes.
-                        </p>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-2">
-                        <div className="inline-flex items-center divide-x divide-rule rounded-lg border border-rule bg-panel text-xs tabular-nums">
-                            <span className="px-3 py-2 text-secondary">
-                                <strong className="font-semibold text-ink">{pending.length}</strong>{' '}
-                                / 50 pending
-                            </span>
-                            <span className="px-3 py-2 text-secondary">
-                                Cash{' '}
-                                <strong className="font-semibold text-ink">
-                                    {inr(portfolio.cashBalance)}
-                                </strong>
-                            </span>
-                        </div>
-
-                        <button
-                            type="button"
-                            className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-rule bg-panel px-3 py-1.5 text-xs font-medium text-ink transition-colors hover:bg-raised disabled:opacity-50"
-                            disabled={!backendReady || working || loading || refreshing}
-                            onClick={() => reload(true)}
-                        >
-                            <RefreshCw
-                                size={14}
-                                className={refreshing ? 'spin' : ''}
-                                aria-hidden="true"
-                            />
-                            <span>{refreshing ? 'Refreshing…' : 'Refresh'}</span>
-                        </button>
+                        <button type="button" className="ov-button" disabled={!backendReady || working || refreshing} onClick={() => reload(true)}>{refreshing ? 'Checking…' : 'Check status'}</button>
+                        <button type="button" className="ov-button" disabled={!backendReady || working || tradingPaused} onClick={() => mutate(() => conditionalOrdersApi.create(token, retry), retry)}>Retry same request</button>
+                        {retryCheckedMissing && <button type="button" className="ov-button" disabled={working || refreshing} onClick={() => { updateRetry(null); setError(''); setMessage(''); }}>Dismiss</button>}
                     </div>
                 </div>
-
-                <Notice error>{error || loadError}</Notice>
-                <Notice>{message}</Notice>
-
-                {retry && (
-                    <div
-                        className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-loss/40 bg-loss/10 px-4 py-3 text-sm text-ink"
-                        role="alert"
-                    >
-                        <span>
-                            Unverified request: <strong>{retry.symbol}</strong> ·{' '}
-                            {orderTypes[retry.type]}.
-                        </span>
-                        <div className="flex flex-wrap items-center gap-2">
-                            <button
-                                type="button"
-                                className="inline-flex min-h-9 items-center rounded-lg border border-rule bg-panel px-3 py-1.5 text-xs font-semibold text-ink hover:bg-raised disabled:opacity-50"
-                                disabled={!backendReady || working || refreshing}
-                                onClick={() => reload(true)}
-                            >
-                                Check status
-                            </button>
-                            <button
-                                type="button"
-                                className="inline-flex min-h-9 items-center rounded-lg border border-rule bg-panel px-3 py-1.5 text-xs font-semibold text-ink hover:bg-raised disabled:opacity-50"
-                                disabled={!backendReady || working || tradingPaused}
-                                onClick={() =>
-                                    mutate(() => conditionalOrdersApi.create(token, retry), retry)
-                                }
-                            >
-                                Retry same request
-                            </button>
-                            {retryCheckedMissing && (
-                                <button
-                                    type="button"
-                                    className="inline-flex min-h-9 items-center rounded-lg border border-rule bg-panel px-3 py-1.5 text-xs font-medium text-ink hover:bg-raised disabled:opacity-50"
-                                    disabled={working || refreshing}
-                                    onClick={() => {
-                                        updateRetry(null);
-                                        setError('');
-                                        setMessage('');
-                                    }}
-                                >
-                                    Dismiss
-                                </button>
-                            )}
+            )}
+            <dl className="pg-strip" data-count="4">
+                <div><dt>Available cash</dt><dd>{inr(portfolio.availableCash)}</dd></div>
+                <div><dt>Reserved cash</dt><dd>{inr(portfolio.reservedCash)}</dd></div>
+                <div><dt>Pending orders</dt><dd>{orders ? waiting : '—'}</dd></div>
+                <div><dt>Room for more</dt><dd>{orders ? <>{Math.max(0, PENDING_LIMIT - waiting)}<small>of {PENDING_LIMIT}</small></> : '—'}</dd></div>
+            </dl>
+            {selected && (
+                <div className="co-layout">
+                    <PriceHistory key={activeSymbol} stock={selected} chart={chart} view={simple} onChange={onView} backendReady={backendReady} levels={levels} zones={zones}>
+                        <div className="co-subject">
+                            <StockMark symbol={activeSymbol} />
+                            <span className="ov-company"><b>{selected.companyName}</b><small>{activeSymbol} · Simulated price</small></span>
+                            <Price key={activeSymbol} value={price} />
+                            <span className="co-own">{owned ? <>You own <b>{owned.toLocaleString('en-IN')}</b>{sellable < owned && `, ${sellable.toLocaleString('en-IN')} available`}</> : 'You don’t own this stock'}</span>
                         </div>
-                    </div>
-                )}
-
-                {/* Balanced Two-Column Workspace */}
-                <div className="grid min-w-0 grid-cols-1 items-start gap-5 min-[1080px]:grid-cols-[minmax(330px,0.9fr)_minmax(0,1.45fr)]">
-                    {/* Left: Create Conditional Order Form */}
-                    <section className="panel min-w-0 overflow-hidden rounded-xl border border-rule bg-panel">
-                        <div className="flex items-center justify-between gap-2 border-b border-rule px-5 py-3.5">
-                            <div className="flex items-center gap-2">
-                                <SlidersHorizontal
-                                    size={15}
-                                    className="text-action"
-                                    aria-hidden="true"
-                                />
-                                <h2 className="text-sm font-semibold tracking-tight text-ink">
-                                    Create conditional order
-                                </h2>
-                            </div>
-                            <span className="rounded border border-rule bg-raised px-2 py-0.5 font-mono text-[10px] uppercase tracking-wider text-secondary">
-                                Paper
-                            </span>
+                        <div className="co-start">
+                            <span>{drawn.length ? 'Drag a marker, type a price, or start again from' : 'Place your price on the chart, starting from'}</span>
+                            {[1, 2, 5, 10].map(size => <button type="button" key={size} disabled={disabled} onClick={() => changeForm(startFrom(type, price, size, tick))}>{size}% away</button>)}
                         </div>
-
-                        <form className="grid min-w-0 gap-4 p-5" onSubmit={submit}>
-                            <label className="grid min-w-0 gap-1.5 text-xs font-medium text-secondary">
-                                <span>Instrument</span>
-                                <select
-                                    value={activeSymbol}
-                                    onChange={(event) => setSymbol(event.target.value)}
-                                    disabled={disabled}
-                                    required
-                                    className="min-h-10 w-full rounded-lg border border-rule bg-canvas px-3 text-sm font-medium text-ink"
-                                >
-                                    {stocks.map((stock) => (
-                                        <option key={stock.symbol} value={stock.symbol}>
-                                            {stock.symbol} · {stock.companyName}
-                                        </option>
-                                    ))}
-                                </select>
-                            </label>
-
-                            <div className="grid grid-cols-2 gap-2 rounded-lg border border-rule bg-canvas/55 px-3.5 py-2.5 text-xs tabular-nums">
-                                <div>
-                                    <span className="block text-[11px] text-secondary">
-                                        Simulated quote
-                                    </span>
-                                    <strong className="mt-0.5 block text-sm font-semibold text-ink">
-                                        {inr(selected?.price)}
-                                    </strong>
-                                </div>
-                                <div className="text-right">
-                                    <span className="block text-[11px] text-secondary">
-                                        Shares owned
-                                    </span>
-                                    <strong className="mt-0.5 block text-sm font-semibold text-ink">
-                                        {shares}
-                                    </strong>
-                                </div>
+                    </PriceHistory>
+                    <form className="mk-card pg-card co-form mk-ticket" onSubmit={submit} noValidate>
+                        <header className="mk-panel-title"><h2>Plan an order</h2></header>
+                        <label className="mk-field"><span>Stock</span>
+                            <select value={activeSymbol} disabled={working} onChange={event => choose({ symbol: event.target.value })}>
+                                {stocks.map(stock => <option key={stock.symbol} value={stock.symbol}>{stock.companyName} ({stock.symbol})</option>)}
+                            </select>
+                        </label>
+                        <div className="mk-field">
+                            <span id="co-types">Order type</span>
+                            <div className="co-types" role="group" aria-labelledby="co-types">
+                                {Object.keys(orderChoices).map(key => (
+                                    <button type="button" key={key} aria-pressed={type === key} disabled={working} onClick={() => key !== type && choose({ type: key })}>{SHORT[key]}</button>
+                                ))}
                             </div>
-
-                            <div className="grid gap-1.5">
-                                <span className="text-xs font-medium text-secondary">
-                                    Order type
-                                </span>
-                                <div
-                                    className="grid grid-cols-3 gap-1.5"
-                                    role="radiogroup"
-                                    aria-label="Order type"
-                                >
-                                    {Object.entries(orderTypes).map(([key, label]) => {
-                                        const active = type === key;
-                                        return (
-                                            <button
-                                                key={key}
-                                                type="button"
-                                                role="radio"
-                                                aria-checked={active}
-                                                disabled={disabled}
-                                                onClick={() => setType(key)}
-                                                className={`min-h-9 rounded-lg border px-2 py-1.5 text-xs font-semibold transition-colors disabled:opacity-50 ${
-                                                    active
-                                                        ? key === 'LIMIT_BUY'
-                                                            ? 'border-action bg-action/15 text-action'
-                                                            : 'border-loss/60 bg-loss/12 text-loss'
-                                                        : 'border-rule bg-canvas text-secondary hover:bg-raised hover:text-ink'
-                                                }`}
-                                            >
-                                                {label}
-                                            </button>
-                                        );
-                                    })}
-                                </div>
-                                <p className="text-[11px] leading-relaxed text-secondary">
-                                    {TYPE_DESCRIPTIONS[type]} Orders execute immediately if already
-                                    eligible.
-                                </p>
-                            </div>
-
-                            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                                <label className="grid min-w-0 gap-1.5 text-xs font-medium text-secondary">
-                                    <span>Quantity (shares)</span>
-                                    <input
-                                        value={quantity}
-                                        onChange={(event) => setQuantity(event.target.value)}
-                                        inputMode="numeric"
-                                        required
-                                        disabled={disabled}
-                                        className="min-h-10 w-full rounded-lg border border-rule bg-canvas px-3 text-sm font-medium tabular-nums text-ink"
-                                    />
-                                </label>
-
-                                <label className="grid min-w-0 gap-1.5 text-xs font-medium text-secondary">
-                                    <span>Target price (INR)</span>
-                                    <input
-                                        value={target}
-                                        onChange={(event) => setTarget(event.target.value)}
-                                        inputMode="decimal"
-                                        placeholder={selected ? String(selected.price) : '0.00'}
-                                        required
-                                        disabled={disabled}
-                                        className="min-h-10 w-full rounded-lg border border-rule bg-canvas px-3 text-sm font-medium tabular-nums text-ink"
-                                    />
-                                </label>
-                            </div>
-
-                            <div className="flex items-center justify-between rounded-lg border border-rule bg-raised/45 px-3.5 py-2.5 text-xs tabular-nums">
-                                <span className="text-secondary">Estimated order value</span>
-                                <strong className="text-sm font-semibold text-ink">
-                                    {estimatedTotal != null ? inr(estimatedTotal) : '—'}
-                                </strong>
-                            </div>
-
-                            <button
-                                type="submit"
-                                className="inline-flex min-h-10 w-full items-center justify-center gap-2 rounded-lg bg-action px-4 py-2.5 text-sm font-semibold text-action-ink transition-opacity hover:opacity-90 disabled:opacity-50"
-                                disabled={disabled || !activeSymbol}
-                            >
-                                {working ? 'Processing…' : 'Create conditional order'}
-                            </button>
-                        </form>
-
-                        <div className="border-t border-rule bg-canvas/45 px-5 py-3.5 text-[11px] leading-relaxed text-secondary">
-                            <div className="mb-1 flex items-center gap-1.5 font-medium text-ink">
-                                <Info size={13} className="text-action" aria-hidden="true" />
-                                Execution rules
-                            </div>
-                            <p>
-                                Cash and shares are not reserved in advance. Pending orders are
-                                evaluated while the simulator runs and rejected if funds or shares
-                                are insufficient at trigger time. A stop-loss may fill below its
-                                target.
-                            </p>
+                            <small>{type === 'LIMIT_BUY' ? 'Buy when the price falls to your limit, or lower.' : type === 'LIMIT_SELL' ? 'Sell when the price rises to your limit, or higher.' : TICKET_TYPES[type][2]}</small>
                         </div>
-                    </section>
-
-                    {/* Right: Pending + Completed Order Tables */}
-                    <div className="flex min-w-0 flex-col gap-5">
-                        {orders === null && loadError ? (
-                            <div className="rounded-xl border border-rule bg-panel px-5 py-8 text-center">
-                                <strong className="block text-sm font-semibold text-ink">
-                                    Conditional orders unavailable right now
-                                </strong>
-                                <p className="mt-1 text-xs text-secondary">
-                                    Use Refresh above to reload your pending and completed orders.
-                                </p>
-                            </div>
-                        ) : (
-                            <>
-                                <OrderTable
-                                    title="Pending orders"
-                                    icon={Clock}
-                                    orders={pending}
-                                    loading={orders === null && loading}
-                                    emptyTitle="No pending orders"
-                                    emptyDescription="Active limit and stop-loss triggers waiting for a target price will appear here."
-                                    disabled={cancelDisabled}
-                                    onCancel={(id) =>
-                                        mutate(() => conditionalOrdersApi.cancel(token, id))
-                                    }
-                                />
-
-                                <OrderTable
-                                    title="Completed order history"
-                                    icon={CheckCircle2}
-                                    orders={closed}
-                                    loading={orders === null && loading}
-                                    emptyTitle="No completed orders yet"
-                                    emptyDescription="Filled, cancelled, and rejected conditional orders are recorded here."
-                                />
-                            </>
-                        )}
-
-                        <p className="text-xs text-secondary">
-                            Up to 50 active pending orders appear first, alongside recent
-                            completed orders (100 orders max total). Filled trades also appear in
-                            Order history.
-                        </p>
-                    </div>
+                        <QuantityPicker id="co-quantity" value={form.quantity} most={most} disabled={working} problem={problem ? 'co-problem' : undefined} onChange={next => changeForm({ quantity: next })} />
+                        <div className="mk-terms">
+                            <PriceFields type={type} form={form} disabled={working} quote={price} onChange={changeForm} />
+                            <ExpiryFields form={form} disabled={working} onChange={changeForm} />
+                        </div>
+                        {problem && <p className="mk-error" id="co-problem" role="alert">{problem}</p>}
+                        {paused && <p className="mk-hint" role="status">{paused}</p>}
+                        <button type="submit" className="mk-submit" data-side={ticket.side} disabled={disabled || Boolean(problem) || !complete}>{working ? 'Working…' : <>Review order <ArrowRight aria-hidden="true" /></>}</button>
+                        <p className="mk-safe">Nothing is placed until you confirm it in the next step.</p>
+                    </form>
+                    <OrderOutcome {...{ type, impact, quantity, problem }} stock={selected} levels={drawn} preview={previews} />
                 </div>
+            )}
+            {orders ? (
+                <PendingOrders orders={pending} stocks={stocks} watching={backendReady && !tradingPaused} disabled={disabled} cancelDisabled={cancelDisabled}
+                    onEdit={setEditing} onCancel={setCancelling} onPick={next => next !== activeSymbol && choose({ symbol: next })} />
+            ) : !loadError && <div className="ov-bone pg-bone-head" role="status" aria-label="Loading your orders" />}
+            {(orders || !loadError) && <PastOrders history={history} query={historyQuery} stocks={stocks} disabled={cancelDisabled} onQuery={showHistory} />}
+
+            {review && selected && (
+                <OrderReview stock={stocks.find(stock => stock.symbol === review.symbol) ?? selected} draft={ticket} reviewed={review} list="Pending orders" previews={previews.previews}
+                    {...{ portfolio, placing, impact, note, sellable }} waitingForPreview={!previews.previews && !previews.error}
+                    disabled={disabled || (!placing && Boolean(problem))} onConfirm={confirm} onClose={() => { setReview(null); setNote(''); }} />
+            )}
+            {editing && (
+                <OrderEditor key={editing.id} order={editing} stock={stocks.find(stock => stock.symbol === editing.symbol)} disabled={cancelDisabled || tradingPaused} onClose={() => setEditing(null)}
+                    onSave={(order, change) => mutate(() => conditionalOrdersApi.modify(token, order.id, change))} />
+            )}
+            {cancelling && (
+                <CancelOrder order={cancelling} name={nameOf(cancelling.symbol)} disabled={cancelDisabled} onClose={() => setCancelling(null)}
+                    onConfirm={() => { const { id } = cancelling; setCancelling(null); mutate(() => conditionalOrdersApi.cancel(token, id)); }} />
+            )}
+            <div className="mk-toasts">
+                {error && <Toast text={error} error onClose={() => setError('')} />}
+                {message && <Toast text={message} onClose={() => setMessage('')} />}
             </div>
         </div>
     );
 }
 
-function OrderTable({
-    title,
-    icon: Icon,
-    orders,
-    loading,
-    emptyTitle,
-    emptyDescription,
-    disabled,
-    onCancel,
-}) {
-    return (
-        <section className="panel min-w-0 overflow-hidden rounded-xl border border-rule bg-panel">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-rule px-5 py-3.5">
-                <div className="flex items-center gap-2">
-                    <Icon size={15} className="text-action" aria-hidden="true" />
-                    <h2 className="text-sm font-semibold tracking-tight text-ink">{title}</h2>
-                    <span className="rounded border border-rule bg-raised px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-secondary">
-                        {orders.length}
-                    </span>
-                </div>
-            </div>
-
-            {loading ? (
-                <Loading label="Loading orders…" />
-            ) : orders.length === 0 ? (
-                <div className="px-5 py-8 text-center">
-                    <strong className="block text-sm font-semibold text-ink">{emptyTitle}</strong>
-                    <p className="mt-1 text-xs text-secondary">{emptyDescription}</p>
-                </div>
-            ) : (
-                <ScrollableTable label={title}>
-                    <table className="w-full border-collapse text-sm tabular-nums">
-                        <thead>
-                            <tr>
-                                <th scope="col" className="pl-4 sm:pl-5">Instrument / Type</th>
-                                <th scope="col" className="right">Qty</th>
-                                <th scope="col" className="right">Target</th>
-                                <th scope="col">Status</th>
-                                <th scope="col" className={onCancel ? '' : 'pr-4 sm:pr-5'}>
-                                    {onCancel ? 'Created' : 'Execution / Time'}
-                                </th>
-                                {onCancel && (
-                                    <th scope="col" className="pr-4 text-right sm:pr-5">
-                                        Action
-                                    </th>
-                                )}
-                            </tr>
-                        </thead>
-                        <tbody>
-                            {orders.map((order) => (
-                                <tr key={order.id} className="transition-colors hover:bg-raised/50">
-                                    <td className="pl-4 sm:pl-5">
-                                        <strong className="block text-sm font-semibold text-ink">
-                                            {order.symbol}
-                                        </strong>
-                                        <small className="block text-xs text-secondary">
-                                            {orderTypes[order.type]}
-                                        </small>
-                                    </td>
-                                    <td className="right number font-medium text-ink">
-                                        {order.quantity}
-                                    </td>
-                                    <td className="right number font-medium text-ink">
-                                        {inr(order.targetPrice)}
-                                    </td>
-                                    <td>
-                                        <span
-                                            className={`inline-flex items-center rounded border px-2 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wider ${statusBadgeClass(
-                                                order.status
-                                            )}`}
-                                        >
-                                            {order.status}
-                                        </span>
-                                        {order.rejectionReason && (
-                                            <small className="mt-1 block max-w-[200px] text-[11px] leading-snug text-loss">
-                                                {order.rejectionReason}
-                                            </small>
-                                        )}
-                                    </td>
-                                    <td className={onCancel ? '' : 'pr-4 sm:pr-5'}>
-                                        {!onCancel && order.executionPrice != null && (
-                                            <strong className="block text-xs font-semibold text-ink">
-                                                {inr(order.executionPrice)}
-                                            </strong>
-                                        )}
-                                        <small className="nowrap block text-xs text-secondary">
-                                            {dateTime(order.completedAt ?? order.createdAt)}
-                                        </small>
-                                    </td>
-                                    {onCancel && (
-                                        <td className="pr-4 text-right sm:pr-5">
-                                            <button
-                                                type="button"
-                                                className="inline-flex min-h-8 items-center gap-1 rounded-md border border-rule bg-canvas px-2.5 py-1 text-xs font-medium text-ink transition-colors hover:border-loss/50 hover:bg-loss/10 hover:text-loss disabled:opacity-50"
-                                                aria-label={`Cancel ${order.symbol} conditional order`}
-                                                disabled={disabled}
-                                                onClick={() => onCancel(order.id)}
-                                            >
-                                                <XCircle size={13} aria-hidden="true" />
-                                                <span>Cancel</span>
-                                            </button>
-                                        </td>
-                                    )}
-                                </tr>
-                            ))}
-                        </tbody>
-                    </table>
-                </ScrollableTable>
-            )}
-        </section>
-    );
-}
+const SHORT = { LIMIT_BUY: 'Limit buy', LIMIT_SELL: 'Limit sell', STOP_LOSS: 'Stop-loss', STOP_LIMIT: 'Stop-limit', TRAILING_STOP: 'Trailing stop', EXIT_PLAN: 'Exit plan' };

@@ -34,11 +34,19 @@ public class Holding {
         costBasis = costBasis.add(cost);
     }
 
+    /**
+     * Weighted-average cost of some of these shares, rounded half up to the paisa. The remainder stays
+     * in the basis, so partial sales never lose or create cost and a full close releases all of it.
+     */
+    public static BigDecimal costOf(int shares, int owned, BigDecimal costBasis) {
+        return shares == owned ? costBasis : costBasis
+                .multiply(BigDecimal.valueOf(shares))
+                .divide(BigDecimal.valueOf(owned), 2, RoundingMode.HALF_UP);
+    }
+
     public BigDecimal remove(int shares) {
         if (shares <= 0 || shares > quantity) throw new IllegalArgumentException("Invalid sell quantity");
-        BigDecimal allocated = shares == quantity ? costBasis : costBasis
-                .multiply(BigDecimal.valueOf(shares))
-                .divide(BigDecimal.valueOf(quantity), 2, RoundingMode.HALF_UP);
+        BigDecimal allocated = costOf(shares, quantity, costBasis);
         quantity -= shares;
         costBasis = costBasis.subtract(allocated);
         return allocated;

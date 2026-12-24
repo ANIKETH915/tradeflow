@@ -2,6 +2,7 @@ package com.tradeflow.analytics;
 
 import java.math.BigDecimal;
 import java.math.MathContext;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -17,6 +18,8 @@ public final class TechnicalIndicators {
     private static final MathContext PRECISION = MathContext.DECIMAL128;
     private static final BigDecimal HUNDRED = BigDecimal.valueOf(100);
     private static final BigDecimal FIFTY = BigDecimal.valueOf(50);
+    /** Prices are recorded about every five minutes. A longer wait means the simulator was not running. */
+    private static final Duration LONGEST_WAIT = Duration.ofMinutes(15);
 
     private TechnicalIndicators() {
     }
@@ -48,6 +51,9 @@ public final class TechnicalIndicators {
      * Aggregate observations into UTC-aligned OHLC buckets.
      * Empty intervals are omitted; the last bucket may still be forming.
      * sampleCount counts observations, not traded volume.
+     *
+     * <p>A recorded price stays executable until the next one replaces it, so a candle opens at the
+     * price in effect when it starts. After a pause in recording it opens at its own first price.
      */
     public static List<Candle> candles(List<PricePoint> observations, long intervalSeconds) {
         if (intervalSeconds < 1 || intervalSeconds > 86_400) {
@@ -57,6 +63,7 @@ public final class TechnicalIndicators {
         List<PricePoint> points = ordered(observations);
         List<Candle> result = new ArrayList<>();
         CandleBuilder current = null;
+        PricePoint previous = null;
 
         for (PricePoint point : points) {
             long epoch = point.time().getEpochSecond();
@@ -67,10 +74,12 @@ public final class TechnicalIndicators {
                 if (current != null) {
                     result.add(current.build());
                 }
-                current = new CandleBuilder(start, point.price());
-            } else {
-                current.add(point.price());
+                boolean continuous = previous != null
+                        && Duration.between(previous.time(), point.time()).compareTo(LONGEST_WAIT) <= 0;
+                current = new CandleBuilder(start, continuous ? previous.price() : point.price());
             }
+            current.add(point.price());
+            previous = point;
         }
 
         if (current != null) {
@@ -225,13 +234,12 @@ public final class TechnicalIndicators {
         private BigDecimal close;
         private int count;
 
-        private CandleBuilder(Instant start, BigDecimal firstPrice) {
+        private CandleBuilder(Instant start, BigDecimal open) {
             this.start = start;
-            this.open = firstPrice;
-            this.high = firstPrice;
-            this.low = firstPrice;
-            this.close = firstPrice;
-            this.count = 1;
+            this.open = open;
+            this.high = open;
+            this.low = open;
+            this.close = open;
         }
 
         private void add(BigDecimal price) {
